@@ -1,0 +1,97 @@
+/*
+ * Copyright (c) 2026 Milind Singh
+ *
+ * SPDX-License-Identifier: MIT
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
+/**
+ * @file main.c
+ * @brief Spotify Thing: now playing with album art and touch controls.
+ *
+ * The board joins Wi-Fi and talks to the Spotify Web API over TLS itself.
+ * Login details live in flash and are entered on the serial shell; see
+ * creds.h. The LVGL screen runs on this thread, the API client on its own.
+ */
+
+#include <zephyr/kernel.h>
+#include <zephyr/device.h>
+#include <zephyr/drivers/display.h>
+#include <lvgl.h>
+
+#include <zephyr/logging/log.h>
+LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
+
+#include "creds.h"
+#include "https.h"
+#include "spotify.h"
+#include "ui.h"
+#include "wifi.h"
+
+/* ========================================================================= */
+/* Configuration */
+/* ========================================================================= */
+
+#define DISPLAY_BRIGHTNESS 200
+#define UI_PERIOD_MS       30
+
+/* ========================================================================= */
+/* Application */
+/* ========================================================================= */
+
+/**
+ * @brief Bring up storage, networking and the client, then run the UI.
+ *
+ * @return 0 when the display is missing, otherwise never returns
+ */
+int main(void)
+{
+    const struct device* disp = DEVICE_DT_GET(DT_CHOSEN(zephyr_display));
+
+    if (!device_is_ready(disp)) {
+        LOG_ERR("Display not ready");
+        return 0;
+    }
+
+    if (creds_init() < 0) {
+        LOG_WRN("Stored login details unavailable");
+    }
+    if (https_init() < 0 || wifi_init() < 0) {
+        LOG_ERR("Network setup failed");
+    }
+
+    ui_init();
+    lv_timer_handler();
+    display_set_brightness(disp, DISPLAY_BRIGHTNESS);
+    display_blanking_off(disp);
+
+    spotify_start();
+    LOG_INF("Ready. Type 'spotify' on the shell to set up.");
+
+    while (true) {
+        uint32_t next;
+
+        ui_update();
+        next = lv_timer_handler();
+        k_msleep(MIN(next, UI_PERIOD_MS));
+    }
+
+    return 0;
+}
