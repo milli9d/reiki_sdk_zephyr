@@ -10,7 +10,7 @@
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/logging/log.h>
 
-LOG_MODULE_REGISTER(ft3168, LOG_LEVEL_DBG);
+LOG_MODULE_REGISTER(ft3168, CONFIG_INPUT_FT3168_LOG_LEVEL);
 
 #include "ft3168.h"
 
