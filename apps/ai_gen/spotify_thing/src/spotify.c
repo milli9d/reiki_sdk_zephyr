@@ -36,6 +36,7 @@ LOG_MODULE_REGISTER(spotify, LOG_LEVEL_INF);
 #define RETRY_ERROR_MS  10000 /* wait after rate limiting or server errors */
 #define WIFI_TIMEOUT_MS 20000
 #define TOKEN_MARGIN_MS 60000 /* refresh this long before the token expires */
+#define VOLUME_HOLD_MS  1500  /* keep a swiped volume over stale poll results */
 
 #define JSON_BUF_SIZE (32 * 1024)
 #define JPEG_BUF_SIZE (160 * 1024)
@@ -53,6 +54,8 @@ enum spotify_msg {
     MSG_TOGGLE   = SPOTIFY_CMD_TOGGLE,
     MSG_NEXT     = SPOTIFY_CMD_NEXT,
     MSG_PREVIOUS = SPOTIFY_CMD_PREVIOUS,
+    MSG_VOL_UP   = SPOTIFY_CMD_VOL_UP,
+    MSG_VOL_DOWN = SPOTIFY_CMD_VOL_DOWN,
     MSG_WAKE,
 };
 
@@ -77,6 +80,9 @@ static int64_t token_expiry_ms;
 static char    wifi_ssid[CREDS_SSID_MAX + 1];
 static char    art_url[160];
 static char    track_id[64];
+
+/** Uptime until which the locally set volume wins over polled values. */
+static int64_t volume_hold_until;
 
 /* ========================================================================= */
 /* State Publishing */
@@ -349,7 +355,7 @@ static int poll_player(void)
     int                   ret;
 
     ret = api_request(HTTP_GET,
-                      "/v1/me/player/currently-playing?market=from_token"
+                      "/v1/me/player?market=from_token"
                       "&additional_types=episode",
                       &rsp);
     if (ret < 0) {
@@ -412,6 +418,9 @@ static int poll_player(void)
     if (mjson_get_int(&doc, "item.duration_ms", &v)) {
         np.duration_ms = (uint32_t)v;
     }
+    np.volume          = mjson_get_int(&doc, "device.volume_percent", &v) ? (int)v : -1;
+    np.supports_volume = false;
+    mjson_get_bool(&doc, "device.supports_volume", &np.supports_volume);
 
     k_mutex_lock(&state_lock, K_FOREVER);
     np.version     = state.version + 1;
@@ -419,7 +428,10 @@ static int poll_player(void)
     np.art         = state.art;
     np.status      = SPOTIFY_PLAYING;
     np.stamp_ms    = k_uptime_get();
-    state          = np;
+    if (np.stamp_ms < volume_hold_until) {
+        np.volume = state.volume;
+    }
+    state = np;
     k_mutex_unlock(&state_lock);
 
     if (strcmp(id, track_id) != 0) {
@@ -446,11 +458,14 @@ static int send_control(enum spotify_cmd cmd)
     struct https_response rsp;
     enum http_method      method = HTTP_POST;
     const char*           path;
+    char                  vol_path[48];
     bool                  playing;
+    int                   volume;
     int                   ret;
 
     k_mutex_lock(&state_lock, K_FOREVER);
     playing = state.is_playing;
+    volume  = state.volume;
     k_mutex_unlock(&state_lock);
 
     switch (cmd) {
@@ -461,6 +476,16 @@ static int send_control(enum spotify_cmd cmd)
             break;
         case SPOTIFY_CMD_NEXT:
             path = "/v1/me/player/next";
+            break;
+        case SPOTIFY_CMD_VOL_UP:
+        case SPOTIFY_CMD_VOL_DOWN:
+            /* spotify_send() already stepped the volume */
+            if (volume < 0) {
+                return 0;
+            }
+            method = HTTP_PUT;
+            snprintf(vol_path, sizeof(vol_path), "/v1/me/player/volume?volume_percent=%d", volume);
+            path = vol_path;
             break;
         default:
             path = "/v1/me/player/previous";
@@ -473,7 +498,9 @@ static int send_control(enum spotify_cmd cmd)
     }
 
     json_buf[rsp.len] = '\0';
-    if (rsp.status == 403) {
+    if (rsp.status == 403 && (cmd == SPOTIFY_CMD_VOL_UP || cmd == SPOTIFY_CMD_VOL_DOWN)) {
+        LOG_WRN("This device does not allow volume control");
+    } else if (rsp.status == 403) {
         set_status(SPOTIFY_ERROR, "Controls need Spotify Premium");
     } else if (rsp.status == 404) {
         set_status(SPOTIFY_ERROR, "Open Spotify on a device first");
@@ -709,6 +736,14 @@ void spotify_send(enum spotify_cmd cmd)
         }
         state.stamp_ms   = now;
         state.is_playing = !state.is_playing;
+        state.version++;
+    } else if ((cmd == SPOTIFY_CMD_VOL_UP || cmd == SPOTIFY_CMD_VOL_DOWN) &&
+               state.status == SPOTIFY_PLAYING && state.supports_volume && state.volume >= 0) {
+        int step = (cmd == SPOTIFY_CMD_VOL_UP) ? SPOTIFY_VOLUME_STEP : -SPOTIFY_VOLUME_STEP;
+
+        /* Optimistic: show the new level now and keep it over stale polls */
+        state.volume      = CLAMP(state.volume + step, 0, 100);
+        volume_hold_until = k_uptime_get() + VOLUME_HOLD_MS;
         state.version++;
     }
     k_mutex_unlock(&state_lock);

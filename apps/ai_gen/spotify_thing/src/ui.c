@@ -12,20 +12,28 @@
 #include "spotify.h"
 #include "ui.h"
 
+/*
+ * Gestures, anywhere on the screen:
+ *
+ *   tap          play / pause
+ *   swipe left   previous track
+ *   swipe right  next track
+ *   swipe up     volume up
+ *   swipe down   volume down
+ */
+
 /* ========================================================================= */
 /* Layout */
 /* ========================================================================= */
 
-#define ART_Y      14
-#define TITLE_Y    326
-#define ARTIST_Y   352
-#define BAR_Y      382
-#define TIME_Y     390
-#define BUTTONS_Y  406
+#define ART_Y      24
+#define TITLE_Y    340
+#define ARTIST_Y   368
+#define BAR_Y      402
 #define TEXT_W     320
-#define BUTTON_GAP 84
-#define PLAY_SIZE  40
 #define ART_RADIUS 14
+
+#define TOAST_MS 900 /* how long the volume/skip pill stays up */
 
 #define COLOR_TEXT   0xFFFFFF
 #define COLOR_SUBTLE 0xB3B3B3
@@ -36,22 +44,24 @@
 /* Private Data */
 /* ========================================================================= */
 
-static lv_obj_t* scr;
-static lv_obj_t* art_img;
-static lv_obj_t* art_placeholder;
-static lv_obj_t* paused_overlay;
-static lv_obj_t* title_lbl;
-static lv_obj_t* artist_lbl;
-static lv_obj_t* bar;
-static lv_obj_t* elapsed_lbl;
-static lv_obj_t* total_lbl;
-static lv_obj_t* controls;
-static lv_obj_t* play_lbl;
+static lv_obj_t*   scr;
+static lv_obj_t*   art_img;
+static lv_obj_t*   art_placeholder;
+static lv_obj_t*   paused_overlay;
+static lv_obj_t*   title_lbl;
+static lv_obj_t*   artist_lbl;
+static lv_obj_t*   bar;
+static lv_obj_t*   elapsed_lbl;
+static lv_obj_t*   total_lbl;
+static lv_obj_t*   toast;
+static lv_obj_t*   toast_lbl;
+static lv_timer_t* toast_timer;
 
 /** Last state pulled from the client. */
 static struct now_playing np;
 static uint32_t           shown_art_version;
 static uint32_t           shown_elapsed_s = UINT32_MAX;
+static int                shown_volume    = -1;
 
 /** Cover header shared by both descriptors. */
 #define ART_DSC_INIT \
@@ -142,53 +152,106 @@ static uint32_t current_progress(void)
 }
 
 /* ========================================================================= */
-/* Events */
+/* Toast */
 /* ========================================================================= */
 
 /**
- * @brief Cover or play button tapped: toggle playback.
+ * @brief Toast timer expired: hide the pill.
  */
-static void on_toggle(lv_event_t* e)
+static void toast_expired(lv_timer_t* t)
+{
+    lv_timer_pause(t);
+    lv_obj_fade_out(toast, 150, 0);
+}
+
+/**
+ * @brief Briefly show a pill over the cover.
+ *
+ * @param[in]   text        what to show
+ */
+static void show_toast(const char* text)
+{
+    lv_label_set_text(toast_lbl, text);
+    /* Cancel a fade-out still running from the previous toast */
+    lv_anim_delete(toast, NULL);
+    lv_obj_set_style_opa(toast, LV_OPA_COVER, 0);
+    lv_obj_set_hidden(toast, false);
+    lv_timer_reset(toast_timer);
+    lv_timer_resume(toast_timer);
+}
+
+/**
+ * @brief Show the volume level in the toast.
+ *
+ * @param[in]   volume      0-100
+ */
+static void show_volume(int volume)
+{
+    char        buf[24];
+    const char* icon = (volume == 0)   ? LV_SYMBOL_MUTE
+                       : (volume < 50) ? LV_SYMBOL_VOLUME_MID
+                                       : LV_SYMBOL_VOLUME_MAX;
+
+    snprintf(buf, sizeof(buf), "%s  %d%%", icon, volume);
+    show_toast(buf);
+}
+
+/* ========================================================================= */
+/* Gestures */
+/* ========================================================================= */
+
+/**
+ * @brief Tap anywhere: toggle playback.
+ *
+ * LVGL still reports a click when a swipe is released, so a release that
+ * produced a gesture is ignored here.
+ */
+static void on_click(lv_event_t* e)
 {
     ARG_UNUSED(e);
+
+    if (lv_indev_get_gesture_dir(lv_indev_active()) != LV_DIR_NONE ||
+        np.status != SPOTIFY_PLAYING) {
+        return;
+    }
+
     spotify_send(SPOTIFY_CMD_TOGGLE);
     ui_update();
 }
 
 /**
- * @brief Next button tapped.
- */
-static void on_next(lv_event_t* e)
-{
-    ARG_UNUSED(e);
-    spotify_send(SPOTIFY_CMD_NEXT);
-}
-
-/**
- * @brief Previous button tapped.
- */
-static void on_previous(lv_event_t* e)
-{
-    ARG_UNUSED(e);
-    spotify_send(SPOTIFY_CMD_PREVIOUS);
-}
-
-/**
- * @brief Swipe anywhere: left for next, right for previous.
+ * @brief Swipe: left/right change track, up/down change volume.
  */
 static void on_gesture(lv_event_t* e)
 {
-    lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
-
     ARG_UNUSED(e);
 
     if (np.status != SPOTIFY_PLAYING) {
         return;
     }
-    if (dir == LV_DIR_LEFT) {
-        spotify_send(SPOTIFY_CMD_NEXT);
-    } else if (dir == LV_DIR_RIGHT) {
-        spotify_send(SPOTIFY_CMD_PREVIOUS);
+
+    switch (lv_indev_get_gesture_dir(lv_indev_active())) {
+        case LV_DIR_LEFT:
+            spotify_send(SPOTIFY_CMD_PREVIOUS);
+            show_toast(LV_SYMBOL_PREV "  Previous");
+            break;
+        case LV_DIR_RIGHT:
+            spotify_send(SPOTIFY_CMD_NEXT);
+            show_toast("Next  " LV_SYMBOL_NEXT);
+            break;
+        case LV_DIR_TOP:
+        case LV_DIR_BOTTOM:
+            if (!np.supports_volume || np.volume < 0) {
+                show_toast(LV_SYMBOL_MUTE "  No volume control");
+                break;
+            }
+            spotify_send(lv_indev_get_gesture_dir(lv_indev_active()) == LV_DIR_TOP
+                             ? SPOTIFY_CMD_VOL_UP
+                             : SPOTIFY_CMD_VOL_DOWN);
+            ui_update();
+            break;
+        default:
+            break;
     }
 }
 
@@ -221,84 +284,69 @@ static lv_obj_t* make_label(int y, const lv_font_t* font, uint32_t color)
 }
 
 /**
- * @brief Create a transparent button showing a symbol.
+ * @brief Create a non-interactive rounded tile the size of the cover.
  *
- * @param[in]   parent      container
- * @param[in]   symbol      LV_SYMBOL_* text
- * @param[in]   cb          click handler
+ * @param[in]   color       fill colour
+ * @param[in]   opa         fill opacity
  *
- * @return the button's label
+ * @return the tile
  */
-static lv_obj_t* make_button(lv_obj_t* parent, const char* symbol, lv_event_cb_t cb)
+static lv_obj_t* make_tile(uint32_t color, lv_opa_t opa)
 {
-    lv_obj_t* btn = lv_button_create(parent);
-    lv_obj_t* lbl = lv_label_create(btn);
+    lv_obj_t* o = lv_obj_create(scr);
 
-    lv_obj_set_size(btn, PLAY_SIZE, PLAY_SIZE);
-    lv_obj_set_style_radius(btn, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_shadow_width(btn, 0, 0);
-    lv_obj_set_style_text_color(btn, lv_color_hex(COLOR_TEXT), 0);
-    lv_obj_set_style_text_font(btn, &lv_font_montserrat_24, 0);
-    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
-    lv_label_set_text(lbl, symbol);
-    lv_obj_center(lbl);
+    lv_obj_set_size(o, ART_SIZE, ART_SIZE);
+    lv_obj_align(o, LV_ALIGN_TOP_MID, 0, ART_Y);
+    lv_obj_set_style_radius(o, ART_RADIUS, 0);
+    lv_obj_set_style_border_width(o, 0, 0);
+    lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
+    lv_obj_set_style_bg_opa(o, opa, 0);
+    lv_obj_set_scrollable(o, false);
+    /* Touches go to the screen, which handles all gestures */
+    lv_obj_set_clickable(o, false);
 
-    return lbl;
+    return o;
+}
+
+/**
+ * @brief Create a big symbol centred in @p parent.
+ */
+static void make_symbol(lv_obj_t* parent, const char* symbol, uint32_t color)
+{
+    lv_obj_t* l = lv_label_create(parent);
+
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+    lv_label_set_text(l, symbol);
+    lv_obj_center(l);
 }
 
 void ui_init(void)
 {
-    lv_obj_t* btn;
-
     scr = lv_screen_active();
     lv_obj_set_scrollable(scr, false);
     lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
     lv_obj_set_style_bg_grad_color(scr, lv_color_black(), 0);
     lv_obj_set_style_bg_grad_dir(scr, LV_GRAD_DIR_VER, 0);
+    lv_obj_add_event_cb(scr, on_click, LV_EVENT_CLICKED, NULL);
     lv_obj_add_event_cb(scr, on_gesture, LV_EVENT_GESTURE, NULL);
 
-    /* Placeholder tile shown until a cover arrives */
-    art_placeholder = lv_obj_create(scr);
-    lv_obj_set_size(art_placeholder, ART_SIZE, ART_SIZE);
-    lv_obj_align(art_placeholder, LV_ALIGN_TOP_MID, 0, ART_Y);
-    lv_obj_set_style_radius(art_placeholder, ART_RADIUS, 0);
-    lv_obj_set_style_border_width(art_placeholder, 0, 0);
-    lv_obj_set_style_bg_color(art_placeholder, lv_color_hex(0x181818), 0);
-    lv_obj_set_scrollable(art_placeholder, false);
-    lv_obj_t* note = lv_label_create(art_placeholder);
-    lv_obj_set_style_text_font(note, &lv_font_montserrat_28, 0);
-    lv_obj_set_style_text_color(note, lv_color_hex(0x535353), 0);
-    lv_label_set_text(note, LV_SYMBOL_AUDIO);
-    lv_obj_center(note);
+    /* Placeholder until a cover arrives */
+    art_placeholder = make_tile(0x181818, LV_OPA_COVER);
+    make_symbol(art_placeholder, LV_SYMBOL_AUDIO, 0x535353);
 
-    /* Cover; tap to toggle playback */
     art_img = lv_image_create(scr);
     lv_obj_set_size(art_img, ART_SIZE, ART_SIZE);
     lv_obj_align(art_img, LV_ALIGN_TOP_MID, 0, ART_Y);
     lv_obj_set_style_radius(art_img, ART_RADIUS, 0);
     lv_obj_set_style_clip_corner(art_img, true, 0);
-    lv_obj_set_clickable(art_img, true);
+    lv_obj_set_clickable(art_img, false);
     lv_obj_set_hidden(art_img, true);
-    lv_obj_add_event_cb(art_img, on_toggle, LV_EVENT_CLICKED, NULL);
 
     /* Dim the cover with a play symbol while paused */
-    paused_overlay = lv_obj_create(scr);
-    lv_obj_set_size(paused_overlay, ART_SIZE, ART_SIZE);
-    lv_obj_align(paused_overlay, LV_ALIGN_TOP_MID, 0, ART_Y);
-    lv_obj_set_style_radius(paused_overlay, ART_RADIUS, 0);
-    lv_obj_set_style_border_width(paused_overlay, 0, 0);
-    lv_obj_set_style_bg_color(paused_overlay, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(paused_overlay, LV_OPA_40, 0);
-    lv_obj_set_scrollable(paused_overlay, false);
-    lv_obj_set_clickable(paused_overlay, true);
+    paused_overlay = make_tile(0x000000, LV_OPA_40);
+    make_symbol(paused_overlay, LV_SYMBOL_PLAY, COLOR_TEXT);
     lv_obj_set_hidden(paused_overlay, true);
-    lv_obj_add_event_cb(paused_overlay, on_toggle, LV_EVENT_CLICKED, NULL);
-    lv_obj_t* big_play = lv_label_create(paused_overlay);
-    lv_obj_set_style_text_font(big_play, &lv_font_montserrat_28, 0);
-    lv_obj_set_style_text_color(big_play, lv_color_hex(COLOR_TEXT), 0);
-    lv_label_set_text(big_play, LV_SYMBOL_PLAY);
-    lv_obj_center(big_play);
 
     title_lbl  = make_label(TITLE_Y, &lv_font_montserrat_20, COLOR_TEXT);
     artist_lbl = make_label(ARTIST_Y, &lv_font_montserrat_16, COLOR_SUBTLE);
@@ -306,45 +354,44 @@ void ui_init(void)
     bar = lv_bar_create(scr);
     lv_obj_set_size(bar, ART_SIZE, 4);
     lv_obj_align(bar, LV_ALIGN_TOP_MID, 0, BAR_Y);
+    lv_obj_set_clickable(bar, false);
     lv_bar_set_range(bar, 0, 1000);
     lv_obj_set_style_bg_color(bar, lv_color_hex(COLOR_TRACK), LV_PART_MAIN);
     lv_obj_set_style_bg_color(bar, lv_color_hex(COLOR_ACCENT), LV_PART_INDICATOR);
     lv_obj_set_style_anim_duration(bar, 200, 0);
+    lv_obj_set_hidden(bar, true);
 
     elapsed_lbl = lv_label_create(scr);
     lv_obj_set_style_text_font(elapsed_lbl, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(elapsed_lbl, lv_color_hex(COLOR_SUBTLE), 0);
-    lv_obj_align_to(elapsed_lbl, bar, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 4);
+    lv_obj_align_to(elapsed_lbl, bar, LV_ALIGN_OUT_BOTTOM_LEFT, 0, 6);
     total_lbl = lv_label_create(scr);
     lv_obj_set_style_text_font(total_lbl, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(total_lbl, lv_color_hex(COLOR_SUBTLE), 0);
-    lv_obj_align_to(total_lbl, bar, LV_ALIGN_OUT_BOTTOM_RIGHT, 0, 4);
+    lv_obj_align_to(total_lbl, bar, LV_ALIGN_OUT_BOTTOM_RIGHT, 0, 6);
 
-    /* Previous, play/pause, next */
-    controls = lv_obj_create(scr);
-    lv_obj_set_size(controls, ART_SIZE, PLAY_SIZE);
-    lv_obj_align(controls, LV_ALIGN_TOP_MID, 0, BUTTONS_Y);
-    lv_obj_set_style_bg_opa(controls, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(controls, 0, 0);
-    lv_obj_set_style_pad_all(controls, 0, 0);
-    lv_obj_set_scrollable(controls, false);
+    /* Pill for volume and skip feedback, over the bottom of the cover */
+    toast = lv_obj_create(scr);
+    lv_obj_set_size(toast, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_align(toast, LV_ALIGN_TOP_MID, 0, ART_Y + ART_SIZE - 64);
+    lv_obj_set_style_radius(toast, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_border_width(toast, 0, 0);
+    lv_obj_set_style_bg_color(toast, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(toast, LV_OPA_70, 0);
+    lv_obj_set_style_pad_hor(toast, 18, 0);
+    lv_obj_set_style_pad_ver(toast, 8, 0);
+    lv_obj_set_scrollable(toast, false);
+    lv_obj_set_clickable(toast, false);
+    toast_lbl = lv_label_create(toast);
+    lv_obj_set_style_text_font(toast_lbl, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_color(toast_lbl, lv_color_hex(COLOR_TEXT), 0);
+    lv_obj_center(toast_lbl);
+    lv_obj_set_hidden(toast, true);
 
-    make_button(controls, LV_SYMBOL_PREV, on_previous);
-    play_lbl = make_button(controls, LV_SYMBOL_PAUSE, on_toggle);
-    make_button(controls, LV_SYMBOL_NEXT, on_next);
-
-    /* Lay the three buttons out around the centre; the middle one is solid */
-    for (int i = 0; i < 3; i++) {
-        lv_obj_align(lv_obj_get_child(controls, i), LV_ALIGN_CENTER, (i - 1) * BUTTON_GAP, 0);
-    }
-    btn = lv_obj_get_parent(play_lbl);
-    lv_obj_set_style_bg_color(btn, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
-    lv_obj_set_style_text_color(btn, lv_color_black(), 0);
-    lv_obj_set_style_text_font(btn, &lv_font_montserrat_20, 0);
-
-    lv_obj_set_hidden(controls, true);
-    lv_obj_set_hidden(bar, true);
+    toast_timer = lv_timer_create(toast_expired, TOAST_MS, NULL);
+    lv_timer_set_repeat_count(toast_timer, -1);
+    lv_timer_pause(toast_timer);
+    lv_timer_set_auto_delete(toast_timer, false);
 
     ui_update();
 }
@@ -368,7 +415,6 @@ static void show_status(void)
 
     lv_label_set_text(title_lbl, headings[np.status]);
     lv_label_set_text(artist_lbl, np.status_text);
-    lv_obj_set_hidden(controls, true);
     lv_obj_set_hidden(bar, true);
     lv_obj_set_hidden(paused_overlay, true);
     lv_label_set_text(elapsed_lbl, "");
@@ -408,17 +454,17 @@ void ui_update(void)
         if (np.status == SPOTIFY_PLAYING || (np.status == SPOTIFY_ERROR && np.title[0])) {
             lv_label_set_text(title_lbl, np.title);
             lv_label_set_text(artist_lbl, np.status == SPOTIFY_ERROR ? np.status_text : np.artist);
-            lv_label_set_text(play_lbl, np.is_playing ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
             fmt_time(buf, sizeof(buf), np.duration_ms);
             lv_label_set_text(total_lbl, buf);
-            lv_obj_set_hidden(controls, false);
             lv_obj_set_hidden(bar, false);
-            if (np.is_playing || np.art == NULL) {
-                lv_obj_set_hidden(paused_overlay, true);
-            } else {
-                lv_obj_set_hidden(paused_overlay, false);
-            }
+            lv_obj_set_hidden(paused_overlay, np.is_playing || np.art == NULL);
             shown_elapsed_s = UINT32_MAX;
+
+            /* Show volume changes, from a swipe here or another device */
+            if (np.volume >= 0 && shown_volume >= 0 && np.volume != shown_volume) {
+                show_volume(np.volume);
+            }
+            shown_volume = np.volume;
         } else {
             show_status();
         }

@@ -30,7 +30,12 @@ enum spotify_cmd {
     SPOTIFY_CMD_TOGGLE,   /**< play if paused, pause if playing */
     SPOTIFY_CMD_NEXT,     /**< skip to the next track */
     SPOTIFY_CMD_PREVIOUS, /**< back to the previous track */
+    SPOTIFY_CMD_VOL_UP,   /**< volume up one step */
+    SPOTIFY_CMD_VOL_DOWN, /**< volume down one step */
 };
+
+/** Volume change per swipe, in percent. */
+#define SPOTIFY_VOLUME_STEP 10
 
 /** Snapshot of the player, copied out for the UI. */
 struct now_playing {
@@ -44,6 +49,8 @@ struct now_playing {
     uint32_t                progress_ms;     /**< position at @ref stamp_ms */
     uint32_t                duration_ms;     /**< track length */
     int64_t                 stamp_ms;        /**< k_uptime_get() when progress was read */
+    int                     volume;          /**< device volume 0-100, -1 if unknown */
+    bool                    supports_volume; /**< the device accepts volume changes */
     uint32_t                art_version;     /**< bumps when the cover changes */
     const struct art_image* art;             /**< current cover, NULL if none */
 };
