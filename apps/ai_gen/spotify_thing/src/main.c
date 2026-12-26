@@ -49,8 +49,41 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 /* Configuration */
 /* ========================================================================= */
 
-#define DISPLAY_BRIGHTNESS 200
+/* Panel brightness, 0-255 */
+#define BRIGHTNESS_ACTIVE  204 /* 80 % */
+#define BRIGHTNESS_IDLE    128 /* 50 % */
+#define IDLE_AFTER_MS      15000
+
+#define FADE_PERIOD_MS     20
+#define FADE_DOWN_STEP     2  /* dims over about 0.8 s */
+#define FADE_UP_STEP       16 /* wakes in about 0.1 s */
+
 #define UI_PERIOD_MS       10
+
+/* ========================================================================= */
+/* Brightness */
+/* ========================================================================= */
+
+/**
+ * @brief Fade towards the brightness that suits how long it has been idle.
+ *
+ * @param[in]   t           timer, with the display device as its user data
+ */
+static void on_fade_timer(lv_timer_t* t)
+{
+    static int level = BRIGHTNESS_ACTIVE;
+    int        target;
+
+    target = (lv_display_get_inactive_time(NULL) < IDLE_AFTER_MS) ? BRIGHTNESS_ACTIVE
+                                                                  : BRIGHTNESS_IDLE;
+    if (level == target) {
+        return;
+    }
+
+    level = (level < target) ? MIN(level + FADE_UP_STEP, target)
+                             : MAX(level - FADE_DOWN_STEP, target);
+    display_set_brightness(lv_timer_get_user_data(t), (uint8_t)level);
+}
 
 /* ========================================================================= */
 /* Application */
@@ -79,8 +112,9 @@ int main(void)
 
     ui_init();
     lv_timer_handler();
-    display_set_brightness(disp, DISPLAY_BRIGHTNESS);
+    display_set_brightness(disp, BRIGHTNESS_ACTIVE);
     display_blanking_off(disp);
+    lv_timer_create(on_fade_timer, FADE_PERIOD_MS, (void*)disp);
 
     spotify_start();
     LOG_INF("Ready. Type 'spotify' on the shell to set up.");

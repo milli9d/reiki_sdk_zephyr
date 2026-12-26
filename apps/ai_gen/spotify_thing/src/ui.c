@@ -393,6 +393,10 @@ static void on_button_timer(lv_timer_t* t)
 
     ARG_UNUSED(t);
 
+    if (pressed != 0) {
+        /* A key wakes the screen, as a touch does */
+        lv_display_trigger_activity(NULL);
+    }
     if (pressed == 0 || np.status != SPOTIFY_PLAYING) {
         return;
     }
