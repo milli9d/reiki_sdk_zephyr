@@ -69,6 +69,8 @@ struct sh8601_config {
 };
 
 struct sh8601_data {
+    /* One API call at a time: a flush thread may write while others send commands */
+    struct k_mutex lock;
 #if DT_ANY_INST_ON_BUS_STATUS_OKAY(mspi)
     struct mspi_dev_cfg mspi_cfg;
     /* Pixel transfers try DMA first and drop to PIO if unsupported */
@@ -378,7 +380,7 @@ static int sh8601_set_window(const struct device* dev, uint16_t x, uint16_t y, u
  * @retval -EINVAL    empty or out of bounds rectangle, or pitch below width
  * @return other negative errno from the bus
  */
-static int sh8601_write(const struct device* dev, const uint16_t x, const uint16_t y,
+static int sh8601_write_locked(const struct device* dev, const uint16_t x, const uint16_t y,
                         const struct display_buffer_descriptor* desc, const void* buf)
 {
     const struct sh8601_config* config = dev->config;
@@ -420,6 +422,38 @@ static int sh8601_write(const struct device* dev, const uint16_t x, const uint16
 }
 
 /**
+ * @brief sh8601_write_locked() with the device lock held, so the window and
+ *        its pixels go out without another command in between.
+ */
+static int sh8601_write(const struct device* dev, const uint16_t x, const uint16_t y,
+                        const struct display_buffer_descriptor* desc, const void* buf)
+{
+    struct sh8601_data* data = dev->data;
+    int                 ret;
+
+    k_mutex_lock(&data->lock, K_FOREVER);
+    ret = sh8601_write_locked(dev, x, y, desc, buf);
+    k_mutex_unlock(&data->lock);
+
+    return ret;
+}
+
+/**
+ * @brief Send one command with the device lock held.
+ */
+static int sh8601_cmd_locked(const struct device* dev, uint8_t cmd, const void* buf, size_t len)
+{
+    struct sh8601_data* data = dev->data;
+    int                 ret;
+
+    k_mutex_lock(&data->lock, K_FOREVER);
+    ret = sh8601_cmd(dev, cmd, buf, len);
+    k_mutex_unlock(&data->lock);
+
+    return ret;
+}
+
+/**
  * @brief Display API: turn the panel output off (DISPOFF).
  *
  * @param[in]   dev         device node pointer
@@ -427,7 +461,7 @@ static int sh8601_write(const struct device* dev, const uint16_t x, const uint16
  * @return 0 on success, negative errno otherwise
  */
 static int sh8601_blanking_on(const struct device* dev)
-{ return sh8601_cmd(dev, MIPI_DCS_SET_DISPLAY_OFF, NULL, 0); }
+{ return sh8601_cmd_locked(dev, MIPI_DCS_SET_DISPLAY_OFF, NULL, 0); }
 
 /**
  * @brief Display API: turn the panel output on (DISPON).
@@ -437,7 +471,7 @@ static int sh8601_blanking_on(const struct device* dev)
  * @return 0 on success, negative errno otherwise
  */
 static int sh8601_blanking_off(const struct device* dev)
-{ return sh8601_cmd(dev, MIPI_DCS_SET_DISPLAY_ON, NULL, 0); }
+{ return sh8601_cmd_locked(dev, MIPI_DCS_SET_DISPLAY_ON, NULL, 0); }
 
 /**
  * @brief Display API: set the panel brightness (WRDISBV).
@@ -448,7 +482,7 @@ static int sh8601_blanking_off(const struct device* dev)
  * @return 0 on success, negative errno otherwise
  */
 static int sh8601_set_brightness(const struct device* dev, const uint8_t brightness)
-{ return sh8601_cmd(dev, MIPI_DCS_SET_DISPLAY_BRIGHTNESS, &brightness, 1); }
+{ return sh8601_cmd_locked(dev, MIPI_DCS_SET_DISPLAY_BRIGHTNESS, &brightness, 1); }
 
 /**
  * @brief Display API: report resolution, pixel formats and orientation.
@@ -498,7 +532,7 @@ static int sh8601_set_pixel_format(const struct device*            dev,
             return -ENOTSUP;
     }
 
-    ret = sh8601_cmd(dev, MIPI_DCS_SET_PIXEL_FORMAT, &colmod, 1);
+    ret = sh8601_cmd_locked(dev, MIPI_DCS_SET_PIXEL_FORMAT, &colmod, 1);
     if (ret < 0) {
         return ret;
     }
@@ -636,7 +670,10 @@ static int sh8601_configure(const struct device* dev)
 static int sh8601_init(const struct device* dev)
 {
     const struct sh8601_config* config = dev->config;
+    struct sh8601_data*         data = dev->data;
     int                         ret;
+
+    k_mutex_init(&data->lock);
 
 #if DT_ANY_INST_ON_BUS_STATUS_OKAY(mspi)
     if (config->mspi_bus != NULL) {

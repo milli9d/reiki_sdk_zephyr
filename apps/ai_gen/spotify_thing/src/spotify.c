@@ -19,6 +19,7 @@ LOG_MODULE_REGISTER(spotify, LOG_LEVEL_INF);
 #include "https.h"
 #include "mjson.h"
 #include "spotify.h"
+#include "tracks.h"
 #include "wifi.h"
 
 /* ========================================================================= */
@@ -38,9 +39,15 @@ LOG_MODULE_REGISTER(spotify, LOG_LEVEL_INF);
 #define TOKEN_MARGIN_MS 60000 /* refresh this long before the token expires */
 #define VOLUME_HOLD_MS  1500  /* keep a swiped volume over stale poll results */
 
-#define JSON_BUF_SIZE (32 * 1024)
+#define SKIP_HOLD_MS    2500  /* keep a skipped-to track over stale poll results */
+#define QUEUE_PERIOD_MS 30000 /* re-read the queue, it can be edited any time */
+
+/* The queue response lists 20 full tracks, each naming every market */
+#define JSON_BUF_SIZE (256 * 1024)
 #define JPEG_BUF_SIZE (160 * 1024)
-#define JSON_TOKENS   1536
+#define JSON_TOKENS   20000
+/* Current, previous and next, plus a few more for stepping back further */
+#define COVER_SLOTS   6
 
 #define THREAD_STACK_SIZE 16384
 #define THREAD_PRIORITY   7
@@ -71,15 +78,32 @@ static K_MUTEX_DEFINE(state_lock);
 static char*             json_buf;
 static uint8_t*          jpeg_buf;
 static struct mjson_tok* json_toks;
-static struct art_image  covers[2];
-static int               cover_back;
+
+/** Decoded covers, keyed by URL. Written by the client thread under state_lock. */
+static struct cover {
+    struct art_image image;
+    char             url[sizeof(((struct track*)0)->art_url)]; /**< empty while unused */
+    int64_t          used_ms;                                  /**< last shown or loaded */
+} covers[COVER_SLOTS];
 
 /** Session. */
 static char    access_token[512];
 static int64_t token_expiry_ms;
 static char    wifi_ssid[CREDS_SSID_MAX + 1];
-static char    art_url[160];
-static char    track_id[64];
+
+/**
+ * Neighbouring tracks, guarded by state_lock. `confirmed` is what Spotify has
+ * reported; `view` is that plus any skips shown before Spotify confirms them.
+ */
+static struct tracks confirmed;
+static struct tracks view;
+
+/** Uptime until which a skipped-to track wins over polled values. */
+static int64_t skip_hold_until;
+
+/** Which track the queue was last read for, and when to read it again. */
+static char    queue_for[sizeof(((struct track*)0)->id)];
+static int64_t queue_due_ms;
 
 /** Uptime until which the locally set volume wins over polled values. */
 static int64_t volume_hold_until;
@@ -115,12 +139,16 @@ static void set_status(enum spotify_status status, const char* fmt, ...)
 }
 
 /**
- * @brief Reject the cover so the next track with art fetches it again.
+ * @brief Forget the tracks, e.g. after logging out.
  */
-static void forget_track(void)
+static void forget_tracks(void)
 {
-    track_id[0] = '\0';
-    art_url[0]  = '\0';
+    k_mutex_lock(&state_lock, K_FOREVER);
+    tracks_reset(&confirmed);
+    tracks_reset(&view);
+    skip_hold_until = 0;
+    queue_for[0]    = '\0';
+    k_mutex_unlock(&state_lock);
 }
 
 /* ========================================================================= */
@@ -257,26 +285,101 @@ static int refresh_token(const struct creds* c)
 /* ========================================================================= */
 
 /**
- * @brief Download and decode a cover, then publish it.
+ * @brief Find a decoded cover. Call with state_lock held.
+ *
+ * @return the slot, or NULL if @p url is not cached
+ */
+static struct cover* find_cover(const char* url)
+{
+    if (url[0] == '\0') {
+        return NULL;
+    }
+    for (int i = 0; i < COVER_SLOTS; i++) {
+        if (strcmp(covers[i].url, url) == 0) {
+            return &covers[i];
+        }
+    }
+    return NULL;
+}
+
+/**
+ * @brief Show a cover if it is cached. Call with state_lock held.
+ */
+static void publish_cover(const char* url)
+{
+    struct cover* c = find_cover(url);
+
+    if (c == NULL) {
+        return;
+    }
+    c->used_ms = k_uptime_get();
+    if (state.art != &c->image) {
+        state.art = &c->image;
+        state.art_version++;
+        state.version++;
+    }
+}
+
+/**
+ * @brief Pick the slot to overwrite: the least recently used one that is
+ *        neither on screen nor a neighbour. Call with state_lock held.
+ */
+static struct cover* claim_cover(void)
+{
+    const struct track* prev   = tracks_previous(&view);
+    const char*         keep[] = { view.current.art_url, view.next.art_url,
+                                   prev != NULL ? prev->art_url : "" };
+    struct cover*       best   = NULL;
+
+    for (int i = 0; i < COVER_SLOTS; i++) {
+        struct cover* c      = &covers[i];
+        bool          wanted = (state.art == &c->image);
+
+        for (int k = 0; k < (int)ARRAY_SIZE(keep); k++) {
+            wanted = wanted || (c->url[0] != '\0' && strcmp(c->url, keep[k]) == 0);
+        }
+        if (c->image.pixels != NULL && !wanted && (best == NULL || c->used_ms < best->used_ms)) {
+            best = c;
+        }
+    }
+    if (best != NULL) {
+        /* Hidden from the UI thread until the new pixels are complete */
+        best->url[0] = '\0';
+    }
+    return best;
+}
+
+/**
+ * @brief Download and decode a cover into the cache, unless it is there.
  *
  * @param[in]   url         https://i.scdn.co/... image URL
+ *
+ * @return true if the cover is cached on return
  */
-static void fetch_cover(const char* url)
+static bool load_cover(const char* url)
 {
     char                  host[64];
     const char*           path;
-    const char*           p     = url + strlen("https://");
-    struct https_response rsp   = { .body = jpeg_buf, .cap = JPEG_BUF_SIZE };
-    struct art_image*     cover = &covers[cover_back];
+    const char*           p;
+    struct https_response rsp = { .body = jpeg_buf, .cap = JPEG_BUF_SIZE };
+    struct cover*         c;
     int                   ret;
 
-    if (jpeg_buf == NULL || cover->pixels == NULL || strncmp(url, "https://", 8) != 0) {
-        return;
+    k_mutex_lock(&state_lock, K_FOREVER);
+    c = find_cover(url);
+    k_mutex_unlock(&state_lock);
+    if (c != NULL) {
+        return true;
     }
 
+    if (jpeg_buf == NULL || strncmp(url, "https://", 8) != 0) {
+        return false;
+    }
+
+    p    = url + strlen("https://");
     path = strchr(p, '/');
     if (path == NULL || (size_t)(path - p) >= sizeof(host)) {
-        return;
+        return false;
     }
     memcpy(host, p, path - p);
     host[path - p] = '\0';
@@ -286,20 +389,22 @@ static void fetch_cover(const char* url)
     if (ret < 0 || rsp.status != 200 || rsp.overflow) {
         LOG_WRN("Cover download failed (%d, HTTP %u%s)", ret, rsp.status,
                 rsp.overflow ? ", too large" : "");
-        return;
-    }
-
-    if (art_decode(jpeg_buf, rsp.len, cover) < 0) {
-        return;
+        return false;
     }
 
     k_mutex_lock(&state_lock, K_FOREVER);
-    state.art = cover;
-    state.art_version++;
-    state.version++;
+    c = claim_cover();
+    k_mutex_unlock(&state_lock);
+    if (c == NULL || art_decode(jpeg_buf, rsp.len, &c->image) < 0) {
+        return false;
+    }
+
+    k_mutex_lock(&state_lock, K_FOREVER);
+    snprintf(c->url, sizeof(c->url), "%s", url);
+    c->used_ms = k_uptime_get();
     k_mutex_unlock(&state_lock);
 
-    cover_back ^= 1;
+    return true;
 }
 
 /* ========================================================================= */
@@ -339,6 +444,91 @@ static void pick_image(const struct mjson_doc* doc, const char* images, char* ur
 }
 
 /**
+ * @brief Read a track or episode object.
+ *
+ * @param[in]   doc         parsed response
+ * @param[in]   at          path of the object, e.g. "item"
+ * @param[out]  t           the track
+ *
+ * @return true if there is a track at @p at
+ */
+static bool parse_track(const struct mjson_doc* doc, const char* at, struct track* t)
+{
+    char    path[64];
+    char    type[16] = "";
+    int64_t v;
+
+    memset(t, 0, sizeof(*t));
+
+#define AT(suffix) (snprintf(path, sizeof(path), "%s." suffix, at), path)
+    if (mjson_find(doc, AT("name")) < 0) {
+        return false;
+    }
+    mjson_get_str(doc, path, t->title, sizeof(t->title));
+    mjson_get_str(doc, AT("type"), type, sizeof(type));
+    mjson_get_str(doc, AT("id"), t->id, sizeof(t->id));
+    if (mjson_get_int(doc, AT("duration_ms"), &v)) {
+        t->duration_ms = (uint32_t)v;
+    }
+
+    if (strcmp(type, "episode") == 0) {
+        mjson_get_str(doc, AT("show.name"), t->artist, sizeof(t->artist));
+        mjson_get_str(doc, AT("show.publisher"), t->album, sizeof(t->album));
+        pick_image(doc, AT("images"), t->art_url, sizeof(t->art_url));
+    } else {
+        int n = MIN(mjson_size(doc, mjson_find(doc, AT("artists"))), 3);
+
+        for (int i = 0; i < n; i++) {
+            char   name[64];
+            size_t used = strlen(t->artist);
+
+            snprintf(path, sizeof(path), "%s.artists.%d.name", at, i);
+            mjson_get_str(doc, path, name, sizeof(name));
+            snprintf(t->artist + used, sizeof(t->artist) - used, "%s%s", i ? ", " : "", name);
+        }
+        mjson_get_str(doc, AT("album.name"), t->album, sizeof(t->album));
+        pick_image(doc, AT("album.images"), t->art_url, sizeof(t->art_url));
+    }
+#undef AT
+
+    return true;
+}
+
+/**
+ * @brief Copy a track's details into a player snapshot.
+ */
+static void show_track(struct now_playing* np, const struct track* t)
+{
+    snprintf(np->title, sizeof(np->title), "%s", t->title);
+    snprintf(np->artist, sizeof(np->artist), "%s", t->artist);
+    snprintf(np->album, sizeof(np->album), "%s", t->album);
+    np->duration_ms = t->duration_ms;
+}
+
+/**
+ * @brief Parse the response in json_buf.
+ *
+ * @return 0 on success, negative errno otherwise
+ */
+static int parse_response(struct mjson_doc* doc, const struct https_response* rsp)
+{
+    int ret;
+
+    if (rsp->overflow) {
+        LOG_WRN("Response larger than %d bytes", JSON_BUF_SIZE);
+        return -ENOMEM;
+    }
+
+    json_buf[rsp->len] = '\0';
+    ret                = mjson_parse(doc, json_buf, rsp->len, json_toks, JSON_TOKENS);
+    if (ret < 0) {
+        LOG_WRN("Response not understood (%d)", ret);
+        return -EIO;
+    }
+    return 0;
+}
+
+/**
  * @brief Read the current playback and publish it.
  *
  * @return HTTP status, or negative errno
@@ -348,9 +538,8 @@ static int poll_player(void)
     struct https_response rsp;
     struct mjson_doc      doc;
     struct now_playing    np = { 0 };
-    char                  id[sizeof(track_id)];
+    static struct track   item;
     char                  type[16] = "";
-    char                  url[sizeof(art_url)];
     int64_t               v;
     int                   ret;
 
@@ -369,60 +558,44 @@ static int poll_player(void)
     if (rsp.status != 200) {
         return rsp.status;
     }
-    if (rsp.overflow) {
-        LOG_WRN("Player response larger than %d bytes", JSON_BUF_SIZE);
-        return -ENOMEM;
-    }
-
-    json_buf[rsp.len] = '\0';
-    ret               = mjson_parse(&doc, json_buf, rsp.len, json_toks, JSON_TOKENS);
+    ret = parse_response(&doc, &rsp);
     if (ret < 0) {
-        LOG_WRN("Player response not understood (%d)", ret);
-        return -EIO;
+        return ret;
     }
 
-    if (mjson_find(&doc, "item.name") < 0) {
+    if (!parse_track(&doc, "item", &item)) {
         mjson_get_str(&doc, "currently_playing_type", type, sizeof(type));
         set_status(SPOTIFY_IDLE, strcmp(type, "ad") == 0 ? "Advertisement" : "Nothing playing");
         return 200;
-    }
-
-    mjson_get_str(&doc, "item.name", np.title, sizeof(np.title));
-    mjson_get_str(&doc, "item.type", type, sizeof(type));
-    mjson_get_str(&doc, "item.id", id, sizeof(id));
-
-    if (strcmp(type, "episode") == 0) {
-        mjson_get_str(&doc, "item.show.name", np.artist, sizeof(np.artist));
-        mjson_get_str(&doc, "item.show.publisher", np.album, sizeof(np.album));
-        pick_image(&doc, "item.images", url, sizeof(url));
-    } else {
-        int n = MIN(mjson_size(&doc, mjson_find(&doc, "item.artists")), 3);
-
-        for (int i = 0; i < n; i++) {
-            char   path[32];
-            char   name[64];
-            size_t used = strlen(np.artist);
-
-            snprintf(path, sizeof(path), "item.artists.%d.name", i);
-            mjson_get_str(&doc, path, name, sizeof(name));
-            snprintf(np.artist + used, sizeof(np.artist) - used, "%s%s", i ? ", " : "", name);
-        }
-        mjson_get_str(&doc, "item.album.name", np.album, sizeof(np.album));
-        pick_image(&doc, "item.album.images", url, sizeof(url));
     }
 
     mjson_get_bool(&doc, "is_playing", &np.is_playing);
     if (mjson_get_int(&doc, "progress_ms", &v)) {
         np.progress_ms = (uint32_t)v;
     }
-    if (mjson_get_int(&doc, "item.duration_ms", &v)) {
-        np.duration_ms = (uint32_t)v;
-    }
     np.volume          = mjson_get_int(&doc, "device.volume_percent", &v) ? (int)v : -1;
     np.supports_volume = false;
     mjson_get_bool(&doc, "device.supports_volume", &np.supports_volume);
+    show_track(&np, &item);
 
     k_mutex_lock(&state_lock, K_FOREVER);
+    if (k_uptime_get() < skip_hold_until && strcmp(item.id, view.current.id) != 0) {
+        /* Spotify has not caught up with the skip yet */
+        k_mutex_unlock(&state_lock);
+        return 200;
+    }
+    skip_hold_until = 0;
+
+    if (strcmp(item.id, view.current.id) == 0) {
+        /* Any skip shown early turned out right */
+        confirmed = view;
+    }
+    if (strcmp(item.id, confirmed.current.id) != 0) {
+        LOG_INF("Now playing: %s - %s", np.artist, np.title);
+    }
+    tracks_observe(&confirmed, &item);
+    view = confirmed;
+
     np.version     = state.version + 1;
     np.art_version = state.art_version;
     np.art         = state.art;
@@ -432,18 +605,96 @@ static int poll_player(void)
         np.volume = state.volume;
     }
     state = np;
+    publish_cover(item.art_url);
     k_mutex_unlock(&state_lock);
 
-    if (strcmp(id, track_id) != 0) {
-        LOG_INF("Now playing: %s - %s", np.artist, np.title);
-        strcpy(track_id, id);
-    }
-    if (url[0] != '\0' && strcmp(url, art_url) != 0) {
-        strcpy(art_url, url);
-        fetch_cover(url);
+    if (load_cover(item.art_url)) {
+        k_mutex_lock(&state_lock, K_FOREVER);
+        /* A swipe during the download may have moved on */
+        if (strcmp(view.current.id, item.id) == 0) {
+            publish_cover(item.art_url);
+        }
+        k_mutex_unlock(&state_lock);
     }
 
     return 200;
+}
+
+/* ========================================================================= */
+/* Prefetch */
+/* ========================================================================= */
+
+/**
+ * @brief Read the queue to learn what comes next.
+ */
+static void fetch_queue(void)
+{
+    struct https_response rsp = { 0 };
+    struct mjson_doc      doc;
+    static struct track   next;
+    char                  playing[sizeof(next.id)] = "";
+
+    if (api_request(HTTP_GET, "/v1/me/player/queue", &rsp) < 0 || rsp.status != 200 ||
+        parse_response(&doc, &rsp) < 0) {
+        LOG_WRN("Queue not available (HTTP %u)", rsp.status);
+        return;
+    }
+
+    mjson_get_str(&doc, "currently_playing.id", playing, sizeof(playing));
+    (void)parse_track(&doc, "queue.0", &next);
+
+    k_mutex_lock(&state_lock, K_FOREVER);
+    /* Only if the queue describes the track we think is playing */
+    if (strcmp(playing, view.current.id) == 0 && skip_hold_until == 0) {
+        confirmed.next = next;
+        view.next      = next;
+    }
+    k_mutex_unlock(&state_lock);
+}
+
+/**
+ * @brief Fetch the neighbours' covers ahead of a skip.
+ *
+ * Gives way to any control waiting in the queue; what is left is picked up
+ * after the next poll.
+ */
+static void prefetch(void)
+{
+    static char         urls[2][sizeof(((struct track*)0)->art_url)];
+    static char         failed[sizeof(urls[0])];
+    const struct track* prev;
+    bool                due;
+
+    if (k_msgq_num_used_get(&spotify_msgq) > 0) {
+        return;
+    }
+
+    k_mutex_lock(&state_lock, K_FOREVER);
+    due = strcmp(queue_for, view.current.id) != 0 || k_uptime_get() >= queue_due_ms;
+    if (due) {
+        strcpy(queue_for, view.current.id);
+        queue_due_ms = k_uptime_get() + QUEUE_PERIOD_MS;
+    }
+    k_mutex_unlock(&state_lock);
+
+    if (due) {
+        fetch_queue();
+    }
+
+    k_mutex_lock(&state_lock, K_FOREVER);
+    prev = tracks_previous(&view);
+    strcpy(urls[0], view.next.id[0] != '\0' ? view.next.art_url : "");
+    strcpy(urls[1], prev != NULL ? prev->art_url : "");
+    k_mutex_unlock(&state_lock);
+
+    for (int i = 0; i < 2; i++) {
+        if (k_msgq_num_used_get(&spotify_msgq) > 0) {
+            return;
+        }
+        if (urls[i][0] != '\0' && strcmp(urls[i], failed) != 0 && !load_cover(urls[i])) {
+            strcpy(failed, urls[i]);
+        }
+    }
 }
 
 /**
@@ -498,6 +749,13 @@ static int send_control(enum spotify_cmd cmd)
     }
 
     json_buf[rsp.len] = '\0';
+    if (rsp.status >= 300 && (cmd == SPOTIFY_CMD_NEXT || cmd == SPOTIFY_CMD_PREVIOUS)) {
+        /* The skip did not happen; let the next poll put the track back */
+        k_mutex_lock(&state_lock, K_FOREVER);
+        view            = confirmed;
+        skip_hold_until = 0;
+        k_mutex_unlock(&state_lock);
+    }
     if (rsp.status == 403 && (cmd == SPOTIFY_CMD_VOL_UP || cmd == SPOTIFY_CMD_VOL_DOWN)) {
         LOG_WRN("This device does not allow volume control");
     } else if (rsp.status == 403) {
@@ -617,16 +875,17 @@ static void alloc_buffers(void)
     json_toks = shared_multi_heap_aligned_alloc(SMH_REG_ATTR_EXTERNAL, 4,
                                                 JSON_TOKENS * sizeof(struct mjson_tok));
     jpeg_buf  = shared_multi_heap_aligned_alloc(SMH_REG_ATTR_EXTERNAL, 4, JPEG_BUF_SIZE);
-    for (int i = 0; i < 2; i++) {
-        covers[i].pixels = shared_multi_heap_aligned_alloc(SMH_REG_ATTR_EXTERNAL, 4,
-                                                           ART_SIZE * ART_SIZE * sizeof(uint16_t));
+    for (int i = 0; i < COVER_SLOTS; i++) {
+        covers[i].image.pixels = shared_multi_heap_aligned_alloc(
+            SMH_REG_ATTR_EXTERNAL, 4, ART_SIZE * ART_SIZE * sizeof(uint16_t));
     }
 
     if (json_buf == NULL || json_toks == NULL) {
         LOG_ERR("PSRAM allocation failed");
         k_panic();
     }
-    if (jpeg_buf == NULL || covers[0].pixels == NULL || covers[1].pixels == NULL) {
+    /* Current, previous, next and one to decode into */
+    if (jpeg_buf == NULL || covers[3].image.pixels == NULL) {
         LOG_WRN("No memory for album art");
     }
 }
@@ -658,7 +917,7 @@ static void spotify_main(void* a, void* b, void* c_)
         }
         if (!ensure_token(&c)) {
             access_token[0] = '\0';
-            forget_track();
+            forget_tracks();
             wait_ms = SYS_FOREVER_MS;
             continue;
         }
@@ -675,7 +934,14 @@ static void spotify_main(void* a, void* b, void* c_)
         ret = poll_player();
         switch (ret) {
             case 200:
+                if (skip_hold_until != 0) {
+                    wait_ms = POLL_AFTER_CMD;
+                    break;
+                }
                 wait_ms = state.is_playing ? POLL_PLAYING_MS : POLL_IDLE_MS;
+                if (state.status == SPOTIFY_PLAYING) {
+                    prefetch();
+                }
                 break;
             case 204:
                 wait_ms = POLL_IDLE_MS;
@@ -737,6 +1003,25 @@ void spotify_send(enum spotify_cmd cmd)
         state.stamp_ms   = now;
         state.is_playing = !state.is_playing;
         state.version++;
+    } else if ((cmd == SPOTIFY_CMD_NEXT || cmd == SPOTIFY_CMD_PREVIOUS) &&
+               state.status == SPOTIFY_PLAYING) {
+        bool known = (cmd == SPOTIFY_CMD_NEXT) ? tracks_skip_next(&view)
+                                               : tracks_skip_previous(&view);
+
+        if (known) {
+            /* Optimistic: show the neighbour now, the polls confirm */
+            show_track(&state, &view.current);
+            state.progress_ms = 0;
+            state.stamp_ms    = k_uptime_get();
+            state.is_playing  = true;
+            state.version++;
+            publish_cover(view.current.art_url);
+            skip_hold_until = state.stamp_ms + SKIP_HOLD_MS;
+        } else {
+            /* Keep earlier skips and take whatever Spotify reports next */
+            confirmed       = view;
+            skip_hold_until = 0;
+        }
     } else if ((cmd == SPOTIFY_CMD_VOL_UP || cmd == SPOTIFY_CMD_VOL_DOWN) &&
                state.status == SPOTIFY_PLAYING && state.supports_volume && state.volume >= 0) {
         int step = (cmd == SPOTIFY_CMD_VOL_UP) ? SPOTIFY_VOLUME_STEP : -SPOTIFY_VOLUME_STEP;

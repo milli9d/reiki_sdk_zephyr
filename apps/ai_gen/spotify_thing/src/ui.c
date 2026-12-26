@@ -234,10 +234,12 @@ static void on_gesture(lv_event_t* e)
         case LV_DIR_LEFT:
             spotify_send(SPOTIFY_CMD_PREVIOUS);
             show_toast(LV_SYMBOL_PREV "  Previous");
+            ui_update();
             break;
         case LV_DIR_RIGHT:
             spotify_send(SPOTIFY_CMD_NEXT);
             show_toast("Next  " LV_SYMBOL_NEXT);
+            ui_update();
             break;
         case LV_DIR_TOP:
         case LV_DIR_BOTTOM:
@@ -435,7 +437,7 @@ static void show_cover(void)
     art_dsc[art_dsc_idx].data = (const uint8_t*)np.art->pixels;
     lv_image_set_src(art_img, &art_dsc[art_dsc_idx]);
     lv_obj_set_hidden(art_img, false);
-    lv_obj_fade_in(art_img, 300, 0);
+    lv_obj_fade_in(art_img, 120, 0);
 
     lv_obj_set_style_bg_color(scr, scale_color(np.art->avg_rgb, 1, 2), 0);
     lv_obj_set_style_bg_color(bar, accent_from(np.art->avg_rgb), LV_PART_INDICATOR);
