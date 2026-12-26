@@ -15,6 +15,7 @@
 LOG_MODULE_REGISTER(spotify, LOG_LEVEL_INF);
 
 #include "art.h"
+#include "cover_store.h"
 #include "creds.h"
 #include "https.h"
 #include "mjson.h"
@@ -30,11 +31,12 @@ LOG_MODULE_REGISTER(spotify, LOG_LEVEL_INF);
 #define API_HOST      "api.spotify.com"
 #define FORM_CTYPE    "application/x-www-form-urlencoded"
 
-#define POLL_PLAYING_MS 2000  /* poll while a track plays */
-#define POLL_IDLE_MS    5000  /* poll while paused or idle */
-#define POLL_AFTER_CMD  400   /* re-read the player shortly after a control */
-#define RETRY_WIFI_MS   10000 /* wait after a failed Wi-Fi join */
-#define RETRY_ERROR_MS  10000 /* wait after rate limiting or server errors */
+#define POLL_PLAYING_MS 500   /* poll while a track plays */
+#define POLL_IDLE_MS    1000  /* poll while paused or idle */
+#define POLL_AFTER_CMD  100   /* re-read the player shortly after a control */
+#define RETRY_WIFI_MS   1000  /* wait after a failed Wi-Fi join */
+#define RETRY_ERROR_MS  2000  /* wait after server or network errors */
+#define RETRY_LIMIT_MS  5000  /* back off when rate limited */
 #define WIFI_TIMEOUT_MS 20000
 #define TOKEN_MARGIN_MS 60000 /* refresh this long before the token expires */
 #define VOLUME_HOLD_MS  1500  /* keep a swiped volume over stale poll results */
@@ -46,8 +48,10 @@ LOG_MODULE_REGISTER(spotify, LOG_LEVEL_INF);
 #define JSON_BUF_SIZE (256 * 1024)
 #define JPEG_BUF_SIZE (160 * 1024)
 #define JSON_TOKENS   20000
-/* Current, previous and next, plus a few more for stepping back further */
-#define COVER_SLOTS   6
+/* Covers kept ready on each side of the current track */
+#define COVER_WINDOW  4
+/* The window, the current cover and two spare to decode into */
+#define COVER_SLOTS   (2 * COVER_WINDOW + 3)
 
 #define THREAD_STACK_SIZE 16384
 #define THREAD_PRIORITY   7
@@ -85,6 +89,10 @@ static struct cover {
     char             url[sizeof(((struct track*)0)->art_url)]; /**< empty while unused */
     int64_t          used_ms;                                  /**< last shown or loaded */
 } covers[COVER_SLOTS];
+
+/** A downloaded JPEG, still in jpeg_buf, waiting to be written to flash. */
+static char   unsaved_url[sizeof(((struct track*)0)->art_url)];
+static size_t unsaved_len;
 
 /** Session. */
 static char    access_token[512];
@@ -214,8 +222,6 @@ static int token_request(const struct creds* c, const char* form)
 
     ret = https_request(HTTP_POST, ACCOUNTS_HOST, "/api/token", headers, FORM_CTYPE, form,
                         strlen(form), &rsp);
-    /* Keep only one TLS session open; the API host is next */
-    https_close();
     if (ret < 0) {
         return ret;
     }
@@ -321,22 +327,40 @@ static void publish_cover(const char* url)
 }
 
 /**
+ * @brief URL of a cover in the window around the current track. Call with
+ *        state_lock held.
+ *
+ * @param[in]   i           0 for the current track, then +1, -1, +2, -2 ...
+ *
+ * @return the URL, empty when that track is not known
+ */
+static const char* window_url(int i)
+{
+    int step = (i + 1) / 2;
+
+    if (i == 0) {
+        return view.current.art_url;
+    }
+    if (i % 2 != 0) {
+        return (step <= view.ahead) ? view.next[step - 1].art_url : "";
+    }
+    return (step <= view.count) ? view.history[view.count - step].art_url : "";
+}
+
+/**
  * @brief Pick the slot to overwrite: the least recently used one that is
- *        neither on screen nor a neighbour. Call with state_lock held.
+ *        neither on screen nor in the window. Call with state_lock held.
  */
 static struct cover* claim_cover(void)
 {
-    const struct track* prev   = tracks_previous(&view);
-    const char*         keep[] = { view.current.art_url, view.next.art_url,
-                                   prev != NULL ? prev->art_url : "" };
-    struct cover*       best   = NULL;
+    struct cover* best = NULL;
 
     for (int i = 0; i < COVER_SLOTS; i++) {
         struct cover* c      = &covers[i];
         bool          wanted = (state.art == &c->image);
 
-        for (int k = 0; k < (int)ARRAY_SIZE(keep); k++) {
-            wanted = wanted || (c->url[0] != '\0' && strcmp(c->url, keep[k]) == 0);
+        for (int k = 0; k <= 2 * COVER_WINDOW && c->url[0] != '\0'; k++) {
+            wanted = wanted || strcmp(c->url, window_url(k)) == 0;
         }
         if (c->image.pixels != NULL && !wanted && (best == NULL || c->used_ms < best->used_ms)) {
             best = c;
@@ -350,7 +374,58 @@ static struct cover* claim_cover(void)
 }
 
 /**
- * @brief Download and decode a cover into the cache, unless it is there.
+ * @brief Write the last download to flash, once it is on screen.
+ */
+static void save_cover(void)
+{
+    if (unsaved_len != 0) {
+        cover_store_save(unsaved_url, jpeg_buf, unsaved_len);
+        unsaved_len = 0;
+    }
+}
+
+/**
+ * @brief Read a cover from the server into jpeg_buf.
+ *
+ * @return length of the JPEG, 0 on failure
+ */
+static size_t download_cover(const char* url)
+{
+    char                  host[64];
+    const char*           path;
+    const char*           p;
+    struct https_response rsp = { .body = jpeg_buf, .cap = JPEG_BUF_SIZE };
+    int                   ret;
+
+    if (strncmp(url, "https://", 8) != 0) {
+        return 0;
+    }
+
+    p    = url + strlen("https://");
+    path = strchr(p, '/');
+    if (path == NULL || (size_t)(path - p) >= sizeof(host)) {
+        return 0;
+    }
+    memcpy(host, p, path - p);
+    host[path - p] = '\0';
+
+    ret = https_request(HTTP_GET, host, path, NULL, NULL, NULL, 0, &rsp);
+    if (ret < 0) {
+        /* A handshake now and then fails; one more try usually works */
+        ret = https_request(HTTP_GET, host, path, NULL, NULL, NULL, 0, &rsp);
+    }
+    if (ret < 0 || rsp.status != 200 || rsp.overflow) {
+        LOG_WRN("Cover download failed (%d, HTTP %u%s)", ret, rsp.status,
+                rsp.overflow ? ", too large" : "");
+        return 0;
+    }
+
+    return rsp.len;
+}
+
+/**
+ * @brief Decode a cover into the PSRAM cache, unless it is there, from flash
+ *        when stored and from the server otherwise.
  *
  * @param[in]   url         https://i.scdn.co/... image URL
  *
@@ -358,12 +433,11 @@ static struct cover* claim_cover(void)
  */
 static bool load_cover(const char* url)
 {
-    char                  host[64];
-    const char*           path;
-    const char*           p;
-    struct https_response rsp = { .body = jpeg_buf, .cap = JPEG_BUF_SIZE };
-    struct cover*         c;
-    int                   ret;
+    struct cover* c;
+    int64_t       start;
+    int64_t       fetched;
+    size_t        len;
+    bool          stored;
 
     k_mutex_lock(&state_lock, K_FOREVER);
     c = find_cover(url);
@@ -372,37 +446,41 @@ static bool load_cover(const char* url)
         return true;
     }
 
-    if (jpeg_buf == NULL || strncmp(url, "https://", 8) != 0) {
+    if (jpeg_buf == NULL || url[0] == '\0') {
         return false;
     }
 
-    p    = url + strlen("https://");
-    path = strchr(p, '/');
-    if (path == NULL || (size_t)(path - p) >= sizeof(host)) {
+    unsaved_len = 0;
+    start       = k_uptime_get();
+    len         = cover_store_load(url, jpeg_buf, JPEG_BUF_SIZE);
+    stored      = len != 0;
+    if (!stored) {
+        len = download_cover(url);
+    }
+    if (len == 0) {
         return false;
     }
-    memcpy(host, p, path - p);
-    host[path - p] = '\0';
-
-    ret = https_request(HTTP_GET, host, path, NULL, NULL, NULL, 0, &rsp);
-    https_close();
-    if (ret < 0 || rsp.status != 200 || rsp.overflow) {
-        LOG_WRN("Cover download failed (%d, HTTP %u%s)", ret, rsp.status,
-                rsp.overflow ? ", too large" : "");
-        return false;
-    }
+    fetched = k_uptime_get();
 
     k_mutex_lock(&state_lock, K_FOREVER);
     c = claim_cover();
     k_mutex_unlock(&state_lock);
-    if (c == NULL || art_decode(jpeg_buf, rsp.len, &c->image) < 0) {
+    if (c == NULL || art_decode(jpeg_buf, len, &c->image) < 0) {
         return false;
     }
+
+    LOG_INF("Cover: %u kB from %s in %lld ms, decoded in %lld ms", (unsigned)(len / 1024),
+            stored ? "flash" : "network", fetched - start, k_uptime_get() - fetched);
 
     k_mutex_lock(&state_lock, K_FOREVER);
     snprintf(c->url, sizeof(c->url), "%s", url);
     c->used_ms = k_uptime_get();
     k_mutex_unlock(&state_lock);
+
+    if (!stored) {
+        snprintf(unsaved_url, sizeof(unsaved_url), "%s", url);
+        unsaved_len = len;
+    }
 
     return true;
 }
@@ -615,6 +693,7 @@ static int poll_player(void)
             publish_cover(item.art_url);
         }
         k_mutex_unlock(&state_lock);
+        save_cover();
     }
 
     return 200;
@@ -631,8 +710,9 @@ static void fetch_queue(void)
 {
     struct https_response rsp = { 0 };
     struct mjson_doc      doc;
-    static struct track   next;
-    char                  playing[sizeof(next.id)] = "";
+    static struct track   next[TRACKS_AHEAD_LEN];
+    char                  playing[sizeof(next[0].id)] = "";
+    int                   n                           = 0;
 
     if (api_request(HTTP_GET, "/v1/me/player/queue", &rsp) < 0 || rsp.status != 200 ||
         parse_response(&doc, &rsp) < 0) {
@@ -641,29 +721,39 @@ static void fetch_queue(void)
     }
 
     mjson_get_str(&doc, "currently_playing.id", playing, sizeof(playing));
-    (void)parse_track(&doc, "queue.0", &next);
+    while (n < TRACKS_AHEAD_LEN) {
+        char at[16];
+
+        snprintf(at, sizeof(at), "queue.%d", n);
+        if (!parse_track(&doc, at, &next[n])) {
+            break;
+        }
+        n++;
+    }
 
     k_mutex_lock(&state_lock, K_FOREVER);
     /* Only if the queue describes the track we think is playing */
     if (strcmp(playing, view.current.id) == 0 && skip_hold_until == 0) {
-        confirmed.next = next;
-        view.next      = next;
+        tracks_set_next(&confirmed, next, n);
+        tracks_set_next(&view, next, n);
     }
     k_mutex_unlock(&state_lock);
 }
 
 /**
- * @brief Fetch the neighbours' covers ahead of a skip.
+ * @brief Fill the window of covers around the current track, nearest first.
  *
- * Gives way to any control waiting in the queue; what is left is picked up
- * after the next poll.
+ * Stops when the next poll is due or a control is waiting; what is left is
+ * picked up next time.
+ *
+ * @param[in]   until_ms    uptime at which to stop starting downloads
  */
-static void prefetch(void)
+static void prefetch(int64_t until_ms)
 {
-    static char         urls[2][sizeof(((struct track*)0)->art_url)];
-    static char         failed[sizeof(urls[0])];
-    const struct track* prev;
-    bool                due;
+    static char url[sizeof(((struct track*)0)->art_url)];
+    static char    failed[sizeof(url)];
+    static int64_t failed_retry_ms;
+    bool           due;
 
     if (k_msgq_num_used_get(&spotify_msgq) > 0) {
         return;
@@ -681,19 +771,26 @@ static void prefetch(void)
         fetch_queue();
     }
 
-    k_mutex_lock(&state_lock, K_FOREVER);
-    prev = tracks_previous(&view);
-    strcpy(urls[0], view.next.id[0] != '\0' ? view.next.art_url : "");
-    strcpy(urls[1], prev != NULL ? prev->art_url : "");
-    k_mutex_unlock(&state_lock);
+    for (int i = 1; i <= 2 * COVER_WINDOW; i++) {
+        bool missing;
 
-    for (int i = 0; i < 2; i++) {
-        if (k_msgq_num_used_get(&spotify_msgq) > 0) {
+        if (k_msgq_num_used_get(&spotify_msgq) > 0 || k_uptime_get() >= until_ms) {
             return;
         }
-        if (urls[i][0] != '\0' && strcmp(urls[i], failed) != 0 && !load_cover(urls[i])) {
-            strcpy(failed, urls[i]);
+
+        k_mutex_lock(&state_lock, K_FOREVER);
+        strcpy(url, window_url(i));
+        missing = url[0] != '\0' && find_cover(url) == NULL;
+        k_mutex_unlock(&state_lock);
+
+        /* A failed cover waits a little, so it does not hold up the rest */
+        if (missing && (strcmp(url, failed) != 0 || k_uptime_get() >= failed_retry_ms) &&
+            !load_cover(url)) {
+            strcpy(failed, url);
+            failed_retry_ms = k_uptime_get() + RETRY_ERROR_MS;
         }
+        /* The UI thread runs first, so a swipe shows before the write */
+        save_cover();
     }
 }
 
@@ -884,8 +981,7 @@ static void alloc_buffers(void)
         LOG_ERR("PSRAM allocation failed");
         k_panic();
     }
-    /* Current, previous, next and one to decode into */
-    if (jpeg_buf == NULL || covers[3].image.pixels == NULL) {
+    if (jpeg_buf == NULL || covers[COVER_SLOTS - 1].image.pixels == NULL) {
         LOG_WRN("No memory for album art");
     }
 }
@@ -903,6 +999,7 @@ static void spotify_main(void* a, void* b, void* c_)
     ARG_UNUSED(c_);
 
     alloc_buffers();
+    (void)cover_store_init();
     creds_set_listener(on_creds_changed);
 
     while (true) {
@@ -940,7 +1037,11 @@ static void spotify_main(void* a, void* b, void* c_)
                 }
                 wait_ms = state.is_playing ? POLL_PLAYING_MS : POLL_IDLE_MS;
                 if (state.status == SPOTIFY_PLAYING) {
-                    prefetch();
+                    /* Downloads use the wait before the next poll */
+                    int64_t next_poll = k_uptime_get() + wait_ms;
+
+                    prefetch(next_poll);
+                    wait_ms = (int)MAX(next_poll - k_uptime_get(), 0);
                 }
                 break;
             case 204:
@@ -952,8 +1053,9 @@ static void spotify_main(void* a, void* b, void* c_)
                 wait_ms         = 0;
                 break;
             case 429:
+                LOG_WRN("Rate limited by Spotify");
                 set_status(SPOTIFY_ERROR, "Rate limited, backing off");
-                wait_ms = RETRY_ERROR_MS;
+                wait_ms = RETRY_LIMIT_MS;
                 break;
             default:
                 set_status(SPOTIFY_ERROR, "Spotify error (%d)", ret);

@@ -5,7 +5,7 @@
 
 /**
  * @file https.h
- * @brief Minimal HTTPS client: one kept-alive TLS connection at a time.
+ * @brief Minimal HTTPS client: kept-alive TLS connections, one per host.
  */
 
 #pragma once
@@ -33,7 +33,7 @@ struct https_response {
 int https_init(void);
 
 /**
- * @brief Make one request, reusing the open connection when the host matches.
+ * @brief Make one request, reusing the open connection to the host if any.
  *
  * Retries once on a fresh connection when a reused one turns out closed.
  *
@@ -53,6 +53,6 @@ int https_request(enum http_method method, const char* host, const char* path,
                   struct https_response* rsp);
 
 /**
- * @brief Close the open connection, if any.
+ * @brief Close all open connections.
  */
 void https_close(void);

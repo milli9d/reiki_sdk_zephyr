@@ -7,7 +7,7 @@
  * @file tracks.h
  * @brief The current track and its neighbours, so a skip can be shown at once.
  *
- * The next track comes from Spotify's queue. Spotify has no call for the
+ * The tracks ahead come from Spotify's queue. Spotify has no call for the
  * previous one, so it is remembered from what has played since boot.
  */
 
@@ -18,6 +18,9 @@
 
 /** Tracks that can be stepped back through. */
 #define TRACKS_HISTORY_LEN 8
+
+/** Tracks known ahead of the current one. */
+#define TRACKS_AHEAD_LEN 4
 
 /** What is needed to show a track; an empty id means "not known". */
 struct track {
@@ -32,7 +35,8 @@ struct track {
 /** The player's neighbourhood. */
 struct tracks {
     struct track current;
-    struct track next;
+    struct track next[TRACKS_AHEAD_LEN];      /**< soonest first */
+    int          ahead;                       /**< used entries of @ref next */
     struct track history[TRACKS_HISTORY_LEN]; /**< oldest first */
     int          count;                       /**< used entries of @ref history */
 };
@@ -49,6 +53,15 @@ void tracks_reset(struct tracks* t);
  * @param[in]   now         the reported track
  */
 void tracks_observe(struct tracks* t, const struct track* now);
+
+/**
+ * @brief Replace the tracks ahead, e.g. from a freshly read queue.
+ *
+ * @param[in,out] t         neighbourhood
+ * @param[in]   next        soonest first
+ * @param[in]   n           entries in @p next; extras are ignored
+ */
+void tracks_set_next(struct tracks* t, const struct track* next, int n);
 
 /**
  * @brief Step to the next track.

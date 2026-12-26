@@ -50,7 +50,7 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 /* ========================================================================= */
 
 #define DISPLAY_BRIGHTNESS 200
-#define UI_PERIOD_MS       30
+#define UI_PERIOD_MS       10
 
 /* ========================================================================= */
 /* Application */

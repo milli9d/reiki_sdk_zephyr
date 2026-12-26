@@ -21,6 +21,7 @@ LOG_MODULE_REGISTER(https, LOG_LEVEL_INF);
 
 #define CA_TAG          1
 #define HOST_MAX        64
+#define CONN_COUNT      2
 #define RECV_BUF_SIZE   2048
 #define REQ_TIMEOUT_MS  15000
 #define SOCK_TIMEOUT_MS 15000
@@ -31,8 +32,16 @@ static const char ca_roots[] = {
     0x00
 };
 
-static int     sock = -1;
-static char    sock_host[HOST_MAX];
+/*
+ * One connection for the API and one for images, so neither pays for a new
+ * handshake after the other has been used.
+ */
+static struct conn {
+    int     sock;
+    char    host[HOST_MAX]; /**< empty while closed */
+    int64_t used_ms;
+} conns[CONN_COUNT] = { { .sock = -1 }, { .sock = -1 } };
+
 static uint8_t recv_buf[RECV_BUF_SIZE];
 
 /* ========================================================================= */
@@ -42,11 +51,12 @@ static uint8_t recv_buf[RECV_BUF_SIZE];
 /**
  * @brief Open a TLS connection to @p host on port 443.
  *
+ * @param[out]  c           slot to use, closed
  * @param[in]   host        server name
  *
  * @return 0 on success, negative errno otherwise
  */
-static int https_connect(const char* host)
+static int https_connect(struct conn* c, const char* host)
 {
     static const sec_tag_t tags[] = { CA_TAG };
     struct zsock_addrinfo  hints  = {
@@ -64,7 +74,7 @@ static int https_connect(const char* host)
         return -EHOSTUNREACH;
     }
 
-    sock = zsock_socket(res->ai_family, SOCK_STREAM, IPPROTO_TLS_1_2);
+    int sock = zsock_socket(res->ai_family, SOCK_STREAM, IPPROTO_TLS_1_2);
     if (sock < 0) {
         ret = -errno;
         goto out;
@@ -86,24 +96,34 @@ static int https_connect(const char* host)
         goto fail;
     }
 
-    strncpy(sock_host, host, sizeof(sock_host) - 1);
+    c->sock = sock;
+    strncpy(c->host, host, sizeof(c->host) - 1);
     ret = 0;
     goto out;
 
 fail:
     zsock_close(sock);
-    sock = -1;
 out:
     zsock_freeaddrinfo(res);
     return ret;
 }
 
+/**
+ * @brief Close one connection, if open.
+ */
+static void conn_close(struct conn* c)
+{
+    if (c->sock >= 0) {
+        zsock_close(c->sock);
+        c->sock    = -1;
+        c->host[0] = '\0';
+    }
+}
+
 void https_close(void)
 {
-    if (sock >= 0) {
-        zsock_close(sock);
-        sock         = -1;
-        sock_host[0] = '\0';
+    for (int i = 0; i < CONN_COUNT; i++) {
+        conn_close(&conns[i]);
     }
 }
 
@@ -148,7 +168,7 @@ static int https_response_cb(struct http_response* hrsp, enum http_final_call fi
  *
  * @return as https_request()
  */
-static int https_send(enum http_method method, const char* host, const char* path,
+static int https_send(int sock, enum http_method method, const char* host, const char* path,
                       const char* const* headers, const char* ctype, const char* body,
                       size_t body_len, struct https_response* rsp)
 {
@@ -195,32 +215,44 @@ int https_request(enum http_method method, const char* host, const char* path,
                   const char* const* headers, const char* ctype, const char* body, size_t body_len,
                   struct https_response* rsp)
 {
-    bool reused = false;
-    int  ret;
+    struct conn* c      = &conns[0];
+    bool         reused = false;
+    int          ret    = 0;
 
-    if (sock >= 0 && strcmp(sock_host, host) == 0) {
-        reused = true;
-    } else {
-        https_close();
-        ret = https_connect(host);
+    /* The open connection to this host, else the longest unused slot */
+    for (int i = 0; i < CONN_COUNT; i++) {
+        if (conns[i].sock >= 0 && strcmp(conns[i].host, host) == 0) {
+            c      = &conns[i];
+            reused = true;
+            break;
+        }
+        if (conns[i].used_ms < c->used_ms) {
+            c = &conns[i];
+        }
+    }
+
+    if (!reused) {
+        conn_close(c);
+        ret = https_connect(c, host);
         if (ret < 0) {
             return ret;
         }
     }
+    c->used_ms = k_uptime_get();
 
-    ret = https_send(method, host, path, headers, ctype, body, body_len, rsp);
+    ret = https_send(c->sock, method, host, path, headers, ctype, body, body_len, rsp);
     if (ret < 0 && reused) {
         /* The server closed the kept-alive connection; try once more */
-        https_close();
-        ret = https_connect(host);
+        conn_close(c);
+        ret = https_connect(c, host);
         if (ret == 0) {
-            ret = https_send(method, host, path, headers, ctype, body, body_len, rsp);
+            ret = https_send(c->sock, method, host, path, headers, ctype, body, body_len, rsp);
         }
     }
 
     if (ret < 0) {
         LOG_WRN("%s %s%s failed (%d)", http_method_str(method), host, path, ret);
-        https_close();
+        conn_close(c);
     }
 
     return ret;

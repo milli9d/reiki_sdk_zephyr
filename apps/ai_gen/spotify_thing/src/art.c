@@ -62,10 +62,12 @@ static size_t art_in(JDEC* jd, uint8_t* buf, size_t n)
 }
 
 /**
- * @brief TJpgDec output: store one decoded RGB888 block as RGB565.
+ * @brief TJpgDec output: store one decoded BGR888 block as RGB565.
+ *
+ * LVGL's copy of TJpgDec writes blue first, matching its own RGB888 layout.
  *
  * @param[in]   jd          decoder; device points at struct art_session
- * @param[in]   bitmap      RGB888 pixels of @p rect
+ * @param[in]   bitmap      BGR888 pixels of @p rect
  * @param[in]   rect        block position in the source image
  *
  * @return 1 to continue decoding
@@ -73,26 +75,27 @@ static size_t art_in(JDEC* jd, uint8_t* buf, size_t n)
 static int art_out(JDEC* jd, void* bitmap, JRECT* rect)
 {
     struct art_session* s   = jd->device;
-    const uint8_t*      rgb = bitmap;
+    const uint8_t*      bgr = bitmap;
 
     for (int y = rect->top; y <= rect->bottom; y++) {
         int dy = y - s->off_y;
 
-        for (int x = rect->left; x <= rect->right; x++, rgb += 3) {
-            int dx = x - s->off_x;
+        for (int x = rect->left; x <= rect->right; x++, bgr += 3) {
+            int     dx = x - s->off_x;
+            uint8_t r = bgr[2], g = bgr[1], b = bgr[0];
 
             if (dx < 0 || dy < 0 || dx >= ART_SIZE || dy >= ART_SIZE) {
                 continue;
             }
 
             s->out->pixels[dy * ART_SIZE + dx] =
-                ((rgb[0] & 0xF8) << 8) | ((rgb[1] & 0xFC) << 3) | (rgb[2] >> 3);
+                ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
 
             /* Every 4th pixel is plenty for the average */
             if (((dx | dy) & 3) == 0) {
-                s->sum[0] += rgb[0];
-                s->sum[1] += rgb[1];
-                s->sum[2] += rgb[2];
+                s->sum[0] += r;
+                s->sum[1] += g;
+                s->sum[2] += b;
                 s->count++;
             }
         }

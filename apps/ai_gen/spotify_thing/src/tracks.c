@@ -28,6 +28,33 @@ void tracks_reset(struct tracks* t)
 const struct track* tracks_previous(const struct tracks* t)
 { return (t->count > 0) ? &t->history[t->count - 1] : NULL; }
 
+void tracks_set_next(struct tracks* t, const struct track* next, int n)
+{
+    t->ahead = (n < TRACKS_AHEAD_LEN) ? n : TRACKS_AHEAD_LEN;
+    memcpy(t->next, next, sizeof(t->next[0]) * t->ahead);
+}
+
+/**
+ * @brief Drop the first @p n tracks ahead.
+ */
+static void drop_next(struct tracks* t, int n)
+{
+    t->ahead -= n;
+    memmove(&t->next[0], &t->next[n], sizeof(t->next[0]) * t->ahead);
+}
+
+/**
+ * @brief Put the current track at the front of the tracks ahead.
+ */
+static void unshift_current(struct tracks* t)
+{
+    int keep = (t->ahead < TRACKS_AHEAD_LEN) ? t->ahead : TRACKS_AHEAD_LEN - 1;
+
+    memmove(&t->next[1], &t->next[0], sizeof(t->next[0]) * keep);
+    t->next[0] = t->current;
+    t->ahead   = keep + 1;
+}
+
 void tracks_observe(struct tracks* t, const struct track* now)
 {
     const struct track* prev = tracks_previous(t);
@@ -35,11 +62,17 @@ void tracks_observe(struct tracks* t, const struct track* now)
     if (strcmp(now->id, t->current.id) != 0) {
         if (prev != NULL && strcmp(now->id, prev->id) == 0) {
             /* Went back: what was playing is now next */
-            t->next = t->current;
+            unshift_current(t);
             t->count--;
         } else {
+            int found = 0;
+
+            while (found < t->ahead && strcmp(now->id, t->next[found].id) != 0) {
+                found++;
+            }
             push_current(t);
-            t->next.id[0] = '\0';
+            /* Moved along the queue, else somewhere unrelated */
+            drop_next(t, (found < t->ahead) ? found + 1 : t->ahead);
         }
     }
     t->current = *now;
@@ -48,12 +81,12 @@ void tracks_observe(struct tracks* t, const struct track* now)
 bool tracks_skip_next(struct tracks* t)
 {
     /* On repeat the queue lists the current track again; a skip will not */
-    if (t->next.id[0] == '\0' || strcmp(t->next.id, t->current.id) == 0) {
+    if (t->ahead == 0 || strcmp(t->next[0].id, t->current.id) == 0) {
         return false;
     }
     push_current(t);
-    t->current    = t->next;
-    t->next.id[0] = '\0';
+    t->current = t->next[0];
+    drop_next(t, 1);
 
     return true;
 }
@@ -63,7 +96,7 @@ bool tracks_skip_previous(struct tracks* t)
     if (t->count == 0) {
         return false;
     }
-    t->next    = t->current;
+    unshift_current(t);
     t->current = t->history[--t->count];
 
     return true;

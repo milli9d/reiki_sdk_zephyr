@@ -13,3 +13,31 @@
 &psram0 {
     size = <DT_SIZE_M(8)>;
 };
+
+/*
+ * Flash layout: a 3 MB app slot, then everything up to the settings partition
+ * for cached album art. The other slots are for MCUboot and for the second and
+ * low power cores, none of which this app uses.
+ */
+/delete-node/ &slot0_partition;
+/delete-node/ &slot1_partition;
+/delete-node/ &slot0_appcpu_partition;
+/delete-node/ &slot1_appcpu_partition;
+/delete-node/ &slot0_lpcore_partition;
+/delete-node/ &slot1_lpcore_partition;
+
+&flash0 {
+    partitions {
+        slot0_partition: partition@20000 {
+            compatible = "zephyr,mapped-partition";
+            label = "image-0";
+            reg = <0x20000 DT_SIZE_K(3072)>;
+        };
+
+        covers_partition: partition@320000 {
+            compatible = "zephyr,mapped-partition";
+            label = "covers";
+            reg = <0x320000 DT_SIZE_K(12864)>;
+        };
+    };
+};
