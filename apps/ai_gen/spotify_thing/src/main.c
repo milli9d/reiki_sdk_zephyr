@@ -41,6 +41,7 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
 #include "creds.h"
 #include "https.h"
+#include "invert.h"
 #include "spotify.h"
 #include "ui.h"
 #include "wifi.h"
@@ -116,6 +117,7 @@ int main(void)
         LOG_ERR("Network setup failed");
     }
 
+    invert_init();
     ui_init();
     lv_timer_handler();
     display_set_brightness(disp, BRIGHTNESS_ACTIVE);

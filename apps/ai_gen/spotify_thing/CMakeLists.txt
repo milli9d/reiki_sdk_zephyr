@@ -19,6 +19,7 @@ target_sources(app PRIVATE
     src/https.c
     src/mjson.c
     src/art.c
+    src/invert.c
     src/buttons.c
     src/cover_store.c
     src/tracks.c

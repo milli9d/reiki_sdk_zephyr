@@ -15,6 +15,7 @@
 LOG_MODULE_REGISTER(creds, LOG_LEVEL_INF);
 
 #include "creds.h"
+#include "invert.h"
 #include "spotify.h"
 
 /* ========================================================================= */
@@ -447,6 +448,44 @@ static int cmd_cache_clear(const struct shell* sh, size_t argc, char** argv)
     return 0;
 }
 
+/**
+ * @brief Shell: `spotify invert [on|off|auto]`.
+ */
+static int cmd_invert(const struct shell* sh, size_t argc, char** argv)
+{
+    static const char* const names[] = {
+        [INVERT_OFF]  = "off",
+        [INVERT_ON]   = "on",
+        [INVERT_AUTO] = "auto",
+    };
+    int32_t g[3];
+
+    if (argc < 2) {
+        shell_print(sh, "Screen invert: %s, now %s", names[invert_get()],
+                    invert_active() ? "upside down" : "normal");
+        if (invert_gravity(g)) {
+            shell_print(sh, "Accelerometer (mm/s^2): x=%d y=%d z=%d", g[0], g[1], g[2]);
+        }
+        return 0;
+    }
+
+    for (int i = 0; i < ARRAY_SIZE(names); i++) {
+        if (strcmp(argv[1], names[i]) == 0) {
+            int ret = invert_set((enum invert_mode)i);
+
+            if (ret < 0) {
+                shell_error(sh, "Changed, but saving failed (%d)", ret);
+            } else {
+                shell_print(sh, "Screen invert: %s", names[i]);
+            }
+            return ret;
+        }
+    }
+
+    shell_error(sh, "Use on, off or auto");
+    return -EINVAL;
+}
+
 SHELL_STATIC_SUBCMD_SET_CREATE(
     cache_cmds, SHELL_CMD_ARG(clear, NULL, "Erase all cached album art", cmd_cache_clear, 1, 0),
     SHELL_SUBCMD_SET_END);
@@ -461,6 +500,7 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
     SHELL_CMD_ARG(status, NULL, "Show stored details", cmd_status, 1, 0),
     SHELL_CMD_ARG(logout, NULL, "Forget the Spotify user token", cmd_logout, 1, 0),
     SHELL_CMD_ARG(forget, NULL, "Erase all stored details", cmd_forget, 1, 0),
+    SHELL_CMD_ARG(invert, NULL, "Turn the screen upside down: invert [on|off|auto]", cmd_invert, 1, 1),
     SHELL_CMD(cache, &cache_cmds, "Album art cache", NULL),
     SHELL_SUBCMD_SET_END);
 
