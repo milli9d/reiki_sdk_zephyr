@@ -42,6 +42,7 @@ LOG_MODULE_REGISTER(spotify, LOG_LEVEL_INF);
 #define VOLUME_HOLD_MS  1500  /* keep a swiped volume over stale poll results */
 
 #define SKIP_HOLD_MS    2500  /* keep a skipped-to track over stale poll results */
+#define SEEK_HOLD_MS    2000  /* likewise a sought-to position */
 #define QUEUE_PERIOD_MS 10000 /* re-read the queue, it can be edited any time */
 
 /* The queue response lists 20 full tracks, each naming every market */
@@ -71,6 +72,7 @@ enum spotify_msg {
     MSG_VOL_DOWN = SPOTIFY_CMD_VOL_DOWN,
     MSG_SHUFFLE  = SPOTIFY_CMD_SHUFFLE,
     MSG_REPEAT   = SPOTIFY_CMD_REPEAT,
+    MSG_SEEK,
     MSG_WAKE,
 };
 
@@ -130,6 +132,14 @@ static int64_t volume_hold_until;
 
 /** Likewise for a shuffle or repeat set with a key. */
 static int64_t mode_hold_until;
+
+/**
+ * The last seek, guarded by state_lock: the track it was in, where to, and
+ * until when that position wins over polled ones.
+ */
+static char     seek_id[sizeof(((struct track*)0)->id)];
+static uint32_t seek_ms;
+static int64_t  seek_hold_until;
 
 /** Set from the shell, acted on by the client thread. */
 static atomic_t clear_art_requested;
@@ -731,6 +741,11 @@ static int poll_player(void)
         /* Changed on another device */
         forget_ahead();
     }
+    if (np.stamp_ms < seek_hold_until && strcmp(item.id, seek_id) == 0) {
+        /* Spotify may still report the position from before the seek */
+        np.progress_ms = state.progress_ms;
+        np.stamp_ms    = state.stamp_ms;
+    }
     state = np;
     publish_cover(item.art_url);
     k_mutex_unlock(&state_lock);
@@ -903,7 +918,7 @@ static void fill_store(void)
  *
  * @return HTTP status, or negative errno
  */
-static int send_control(enum spotify_cmd cmd)
+static int send_control(enum spotify_msg cmd)
 {
     struct https_response rsp;
     enum http_method      method = HTTP_POST;
@@ -913,6 +928,7 @@ static int send_control(enum spotify_cmd cmd)
     bool                  shuffle;
     enum spotify_repeat   repeat;
     int                   volume;
+    uint32_t              position;
     int                   ret;
 
     k_mutex_lock(&state_lock, K_FOREVER);
@@ -920,19 +936,20 @@ static int send_control(enum spotify_cmd cmd)
     volume  = state.volume;
     shuffle = state.shuffle;
     repeat  = state.repeat;
+    position = seek_ms;
     k_mutex_unlock(&state_lock);
 
     switch (cmd) {
-        case SPOTIFY_CMD_TOGGLE:
+        case MSG_TOGGLE:
             /* spotify_send() already flipped is_playing to the wanted state */
             method = HTTP_PUT;
             path   = playing ? "/v1/me/player/play" : "/v1/me/player/pause";
             break;
-        case SPOTIFY_CMD_NEXT:
+        case MSG_NEXT:
             path = "/v1/me/player/next";
             break;
-        case SPOTIFY_CMD_VOL_UP:
-        case SPOTIFY_CMD_VOL_DOWN:
+        case MSG_VOL_UP:
+        case MSG_VOL_DOWN:
             /* spotify_send() already stepped the volume */
             if (volume < 0) {
                 return 0;
@@ -941,16 +958,21 @@ static int send_control(enum spotify_cmd cmd)
             snprintf(query, sizeof(query), "/v1/me/player/volume?volume_percent=%d", volume);
             path = query;
             break;
-        case SPOTIFY_CMD_SHUFFLE:
+        case MSG_SHUFFLE:
             /* spotify_send() already set the wanted mode, as for repeat */
             method = HTTP_PUT;
             snprintf(query, sizeof(query), "/v1/me/player/shuffle?state=%s",
                      shuffle ? "true" : "false");
             path = query;
             break;
-        case SPOTIFY_CMD_REPEAT:
+        case MSG_REPEAT:
             method = HTTP_PUT;
             snprintf(query, sizeof(query), "/v1/me/player/repeat?state=%s", repeat_names[repeat]);
+            path = query;
+            break;
+        case MSG_SEEK:
+            method = HTTP_PUT;
+            snprintf(query, sizeof(query), "/v1/me/player/seek?position_ms=%u", position);
             path = query;
             break;
         default:
@@ -964,7 +986,7 @@ static int send_control(enum spotify_cmd cmd)
     }
 
     json_buf[rsp.len] = '\0';
-    if (rsp.status >= 300 && (cmd == SPOTIFY_CMD_NEXT || cmd == SPOTIFY_CMD_PREVIOUS)) {
+    if (rsp.status >= 300 && (cmd == MSG_NEXT || cmd == MSG_PREVIOUS)) {
         /* The skip did not happen; let the next poll put the track back */
         k_mutex_lock(&state_lock, K_FOREVER);
         view            = confirmed;
@@ -972,11 +994,14 @@ static int send_control(enum spotify_cmd cmd)
         stale_until     = 0;
         k_mutex_unlock(&state_lock);
     }
-    if (rsp.status >= 300 && (cmd == SPOTIFY_CMD_SHUFFLE || cmd == SPOTIFY_CMD_REPEAT)) {
+    if (rsp.status >= 300 && (cmd == MSG_SHUFFLE || cmd == MSG_REPEAT)) {
         /* Let the next poll show the real mode again */
         mode_hold_until = 0;
     }
-    if (rsp.status == 403 && (cmd == SPOTIFY_CMD_VOL_UP || cmd == SPOTIFY_CMD_VOL_DOWN)) {
+    if (rsp.status >= 300 && cmd == MSG_SEEK) {
+        seek_hold_until = 0;
+    }
+    if (rsp.status == 403 && (cmd == MSG_VOL_UP || cmd == MSG_VOL_DOWN)) {
         LOG_WRN("This device does not allow volume control");
     } else if (rsp.status == 403) {
         set_status(SPOTIFY_ERROR, "Controls need Spotify Premium");
@@ -1168,7 +1193,7 @@ static void spotify_main(void* a, void* b, void* c_)
         }
 
         if (have_cmd && msg != MSG_WAKE) {
-            ret = send_control((enum spotify_cmd)msg);
+            ret = send_control((enum spotify_msg)msg);
             if (ret == 401) {
                 access_token[0] = '\0';
             }
@@ -1246,6 +1271,26 @@ bool spotify_get(struct now_playing* out, uint32_t since)
     return changed;
 }
 
+void spotify_seek(uint32_t position_ms)
+{
+    uint8_t msg = MSG_SEEK;
+
+    k_mutex_lock(&state_lock, K_FOREVER);
+    if (state.status != SPOTIFY_PLAYING) {
+        k_mutex_unlock(&state_lock);
+        return;
+    }
+    strcpy(seek_id, view.current.id);
+    seek_ms           = position_ms;
+    state.progress_ms = position_ms;
+    state.stamp_ms    = k_uptime_get();
+    seek_hold_until   = state.stamp_ms + SEEK_HOLD_MS;
+    state.version++;
+    k_mutex_unlock(&state_lock);
+
+    (void)k_msgq_put(&spotify_msgq, &msg, K_NO_WAIT);
+}
+
 void spotify_send(enum spotify_cmd cmd)
 {
     uint8_t msg = (uint8_t)cmd;
@@ -1264,6 +1309,7 @@ void spotify_send(enum spotify_cmd cmd)
     } else if ((cmd == SPOTIFY_CMD_NEXT || cmd == SPOTIFY_CMD_PREVIOUS) &&
                state.status == SPOTIFY_PLAYING) {
         strcpy(stale_id, view.current.id);
+        seek_hold_until = 0;
         bool known = (cmd == SPOTIFY_CMD_NEXT) ? tracks_skip_next(&view)
                                                : tracks_skip_previous(&view);
         stale_until = k_uptime_get() + SKIP_HOLD_MS;

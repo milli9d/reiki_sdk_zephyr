@@ -89,6 +89,13 @@ bool spotify_get(struct now_playing* out, uint32_t since);
 void spotify_clear_art_cache(void);
 
 /**
+ * @brief Jump to a position in the current track; the UI is updated at once.
+ *
+ * @param[in]   position_ms where to play from
+ */
+void spotify_seek(uint32_t position_ms);
+
+/**
  * @brief Queue a player control; the UI is updated optimistically.
  *
  * @param[in]   cmd         control to send

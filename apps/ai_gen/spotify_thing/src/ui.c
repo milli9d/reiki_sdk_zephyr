@@ -22,6 +22,8 @@
  *   swipe right  previous track
  *   swipe up     volume up
  *   swipe down   volume down
+ *   hold right   scrub forward, seeking on release
+ *   hold left    scrub back
  *
  * Keys: BOOT toggles shuffle, PWR steps through the repeat modes.
  */
@@ -39,6 +41,13 @@
 
 #define TOAST_MS  900 /* how long the volume/skip pill stays up */
 #define BUTTON_MS 20  /* key sampling period */
+
+#define HOLD_MS         500   /* press this long to start scrubbing */
+#define HOLD_SLOP       30    /* pixels a held finger may drift */
+#define SCRUB_STEP_MS   2000  /* per long press repeat, every 100 ms */
+#define SCRUB_FAST_MS   5000  /* the same, once held for a while */
+#define SCRUB_FAST_AT   20    /* repeats before speeding up */
+#define SCRUB_END_GAP   2000  /* stop short of the end, which would skip */
 
 #define COLOR_TEXT   0xFFFFFF
 #define COLOR_SUBTLE 0xB3B3B3
@@ -69,6 +78,14 @@ static struct now_playing np;
 static uint32_t           shown_art_version;
 static uint32_t           shown_elapsed_s = UINT32_MAX;
 static int                shown_volume    = -1;
+
+/** A hold in progress. */
+static lv_point_t press_point;
+static bool       scrubbing;
+static int        scrub_dir; /**< 1 forward, -1 back */
+static int        scrub_steps;
+static uint32_t   scrub_ms;
+static char       scrub_title[sizeof(np.title)];
 
 /** Cover header shared by both descriptors. */
 #define ART_DSC_INIT \
@@ -211,7 +228,7 @@ static void show_volume(int volume)
  * @brief Tap anywhere: toggle playback.
  *
  * LVGL still reports a click when a swipe is released, so a release that
- * produced a gesture is ignored here.
+ * produced a gesture is ignored here. Holds are not short clicks.
  */
 static void on_click(lv_event_t* e)
 {
@@ -233,7 +250,7 @@ static void on_gesture(lv_event_t* e)
 {
     ARG_UNUSED(e);
 
-    if (np.status != SPOTIFY_PLAYING) {
+    if (np.status != SPOTIFY_PLAYING || scrubbing) {
         return;
     }
 
@@ -261,6 +278,100 @@ static void on_gesture(lv_event_t* e)
             break;
         default:
             break;
+    }
+}
+
+/* ========================================================================= */
+/* Scrubbing */
+/* ========================================================================= */
+
+/**
+ * @brief Move the scrub position one step and show it.
+ *
+ * @param[in]   step_ms     distance to move
+ */
+static void scrub_by(uint32_t step_ms)
+{
+    uint32_t end = np.duration_ms - MIN(np.duration_ms, SCRUB_END_GAP);
+    char     time[16];
+    char     text[32];
+
+    if (scrub_dir > 0) {
+        scrub_ms = MAX(scrub_ms, MIN(scrub_ms + step_ms, end));
+    } else {
+        scrub_ms -= MIN(scrub_ms, step_ms);
+    }
+
+    fmt_time(time, sizeof(time), scrub_ms);
+    snprintf(text, sizeof(text), "%s  %s", scrub_dir > 0 ? LV_SYMBOL_NEXT : LV_SYMBOL_PREV, time);
+    show_toast(text);
+    ui_update();
+}
+
+/**
+ * @brief Note where a press started.
+ */
+static void on_press(lv_event_t* e)
+{
+    ARG_UNUSED(e);
+
+    lv_indev_get_point(lv_indev_active(), &press_point);
+}
+
+/**
+ * @brief A finger held still: start scrubbing, towards the side it is on.
+ */
+static void on_hold(lv_event_t* e)
+{
+    lv_point_t p;
+
+    ARG_UNUSED(e);
+
+    lv_indev_get_point(lv_indev_active(), &p);
+    /* A slow swipe is not a hold */
+    if (np.status != SPOTIFY_PLAYING || np.duration_ms == 0 ||
+        lv_indev_get_gesture_dir(lv_indev_active()) != LV_DIR_NONE ||
+        LV_ABS(p.x - press_point.x) > HOLD_SLOP || LV_ABS(p.y - press_point.y) > HOLD_SLOP) {
+        return;
+    }
+
+    scrubbing   = true;
+    scrub_dir   = (p.x >= lv_obj_get_width(scr) / 2) ? 1 : -1;
+    scrub_steps = 0;
+    scrub_ms    = current_progress();
+    strcpy(scrub_title, np.title);
+    scrub_by(SCRUB_STEP_MS);
+}
+
+/**
+ * @brief Still held: keep scrubbing.
+ */
+static void on_hold_repeat(lv_event_t* e)
+{
+    ARG_UNUSED(e);
+
+    /* Give up if the track changed under the finger */
+    if (scrubbing && strcmp(scrub_title, np.title) != 0) {
+        scrubbing = false;
+    }
+    if (scrubbing) {
+        scrub_by(++scrub_steps < SCRUB_FAST_AT ? SCRUB_STEP_MS : SCRUB_FAST_MS);
+    }
+}
+
+/**
+ * @brief Finger lifted: seek to where the scrub got to.
+ */
+static void on_release(lv_event_t* e)
+{
+    ARG_UNUSED(e);
+
+    if (scrubbing) {
+        scrubbing = false;
+        if (strcmp(scrub_title, np.title) == 0) {
+            spotify_seek(scrub_ms);
+            ui_update();
+        }
     }
 }
 
@@ -385,7 +496,15 @@ void ui_init(void)
     lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
     lv_obj_set_style_bg_grad_color(scr, lv_color_black(), 0);
     lv_obj_set_style_bg_grad_dir(scr, LV_GRAD_DIR_VER, 0);
-    lv_obj_add_event_cb(scr, on_click, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(scr, on_click, LV_EVENT_SHORT_CLICKED, NULL);
+    lv_obj_add_event_cb(scr, on_press, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(scr, on_hold, LV_EVENT_LONG_PRESSED, NULL);
+    lv_obj_add_event_cb(scr, on_hold_repeat, LV_EVENT_LONG_PRESSED_REPEAT, NULL);
+    lv_obj_add_event_cb(scr, on_release, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_event_cb(scr, on_release, LV_EVENT_PRESS_LOST, NULL);
+    for (lv_indev_t* in = lv_indev_get_next(NULL); in != NULL; in = lv_indev_get_next(in)) {
+        lv_indev_set_long_press_time(in, HOLD_MS);
+    }
     lv_obj_add_event_cb(scr, on_gesture, LV_EVENT_GESTURE, NULL);
 
     /* Placeholder until a cover arrives */
@@ -549,7 +668,7 @@ void ui_update(void)
     }
 
     /* Advance the bar locally between polls */
-    elapsed = current_progress();
+    elapsed = scrubbing ? scrub_ms : current_progress();
     lv_bar_set_value(bar, (int32_t)((uint64_t)elapsed * 1000 / np.duration_ms), LV_ANIM_ON);
     if (elapsed / 1000 != shown_elapsed_s) {
         shown_elapsed_s = elapsed / 1000;
