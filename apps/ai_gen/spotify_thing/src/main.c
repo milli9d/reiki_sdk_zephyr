@@ -52,7 +52,9 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 /* Panel brightness, 0-255 */
 #define BRIGHTNESS_ACTIVE  204 /* 80 % */
 #define BRIGHTNESS_IDLE    128 /* 50 % */
+#define BRIGHTNESS_AWAY    77  /* 30 % */
 #define IDLE_AFTER_MS      15000
+#define AWAY_AFTER_MS      (5 * 60 * 1000)
 
 #define FADE_PERIOD_MS     20
 #define FADE_DOWN_STEP     2  /* dims over about 0.8 s */
@@ -72,10 +74,14 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 static void on_fade_timer(lv_timer_t* t)
 {
     static int level = BRIGHTNESS_ACTIVE;
+    uint32_t   idle_ms = lv_display_get_inactive_time(NULL);
     int        target;
 
-    target = (lv_display_get_inactive_time(NULL) < IDLE_AFTER_MS) ? BRIGHTNESS_ACTIVE
-                                                                  : BRIGHTNESS_IDLE;
+    if (idle_ms < IDLE_AFTER_MS) {
+        target = BRIGHTNESS_ACTIVE;
+    } else {
+        target = (idle_ms < AWAY_AFTER_MS) ? BRIGHTNESS_IDLE : BRIGHTNESS_AWAY;
+    }
     if (level == target) {
         return;
     }
