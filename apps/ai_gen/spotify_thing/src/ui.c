@@ -10,6 +10,7 @@
 
 #include "art.h"
 #include "buttons.h"
+#include "invert.h"
 #include "splash.h"
 #include "spotify.h"
 #include "ui.h"
@@ -25,7 +26,8 @@
  *   hold right   scrub forward, seeking on release
  *   hold left    scrub back
  *
- * Keys: BOOT toggles shuffle, PWR steps through the repeat modes.
+ * Keys: BOOT toggles shuffle, PWR steps through the repeat modes. With the
+ * screen upside down they swap, so each place on the case keeps its job.
  */
 
 /* ========================================================================= */
@@ -399,6 +401,11 @@ static void on_button_timer(lv_timer_t* t)
     }
     if (pressed == 0 || np.status != SPOTIFY_PLAYING) {
         return;
+    }
+
+    if (invert_active()) {
+        pressed = ((pressed & BUTTON_SHUFFLE) != 0 ? BUTTON_REPEAT : 0) |
+                  ((pressed & BUTTON_REPEAT) != 0 ? BUTTON_SHUFFLE : 0);
     }
 
     if ((pressed & BUTTON_SHUFFLE) != 0) {
