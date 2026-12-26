@@ -15,6 +15,7 @@
 LOG_MODULE_REGISTER(creds, LOG_LEVEL_INF);
 
 #include "creds.h"
+#include "spotify.h"
 
 /* ========================================================================= */
 /* Private Data */
@@ -432,6 +433,24 @@ static int cmd_forget(const struct shell* sh, size_t argc, char** argv)
     return 0;
 }
 
+/**
+ * @brief Shell: `spotify cache clear`.
+ */
+static int cmd_cache_clear(const struct shell* sh, size_t argc, char** argv)
+{
+    ARG_UNUSED(argc);
+    ARG_UNUSED(argv);
+
+    spotify_clear_art_cache();
+    shell_print(sh, "Clearing the album art cache");
+
+    return 0;
+}
+
+SHELL_STATIC_SUBCMD_SET_CREATE(
+    cache_cmds, SHELL_CMD_ARG(clear, NULL, "Erase all cached album art", cmd_cache_clear, 1, 0),
+    SHELL_SUBCMD_SET_END);
+
 SHELL_STATIC_SUBCMD_SET_CREATE(
     spotify_cmds, SHELL_CMD_ARG(wifi, NULL, "Set Wi-Fi: wifi <ssid> [password]", cmd_wifi, 2, 1),
     SHELL_CMD_ARG(app, NULL, "Set developer app: app <client_id> <client_secret>", cmd_app, 3, 0),
@@ -442,6 +461,7 @@ SHELL_STATIC_SUBCMD_SET_CREATE(
     SHELL_CMD_ARG(status, NULL, "Show stored details", cmd_status, 1, 0),
     SHELL_CMD_ARG(logout, NULL, "Forget the Spotify user token", cmd_logout, 1, 0),
     SHELL_CMD_ARG(forget, NULL, "Erase all stored details", cmd_forget, 1, 0),
+    SHELL_CMD(cache, &cache_cmds, "Album art cache", NULL),
     SHELL_SUBCMD_SET_END);
 
 SHELL_CMD_REGISTER(spotify, &spotify_cmds, "Spotify login and Wi-Fi setup", NULL);

@@ -41,3 +41,12 @@
         };
     };
 };
+
+/ {
+    zephyr,user {
+        /* BOOT key, pulled up on the board */
+        shuffle-button-gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
+        /* PWR key, seen through a transistor on the IO expander */
+        repeat-button-gpios = <&tca9554apwr 4 GPIO_ACTIVE_HIGH>;
+    };
+};

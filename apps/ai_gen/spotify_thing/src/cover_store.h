@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -24,6 +25,18 @@
  * @return 0 on success, negative errno otherwise (the other calls then do nothing)
  */
 int cover_store_init(void);
+
+/**
+ * @brief Forget every cached cover.
+ *
+ * @return how many were erased
+ */
+int cover_store_clear(void);
+
+/**
+ * @brief Whether a cover is cached, without reading it or counting it as used.
+ */
+bool cover_store_has(const char* url);
 
 /**
  * @brief Read a cached cover.

@@ -115,6 +115,34 @@ int cover_store_init(void)
     return 0;
 }
 
+int cover_store_clear(void)
+{
+    int count = 0;
+
+    for (int i = 0; area != NULL && i < SLOT_COUNT; i++) {
+        if (slots[i].used == 0) {
+            continue;
+        }
+        /* Erasing the sector with the header is enough to drop the entry */
+        if (flash_area_erase(area, i * SLOT_SIZE, SECTOR_SIZE) < 0) {
+            LOG_WRN("Flash erase failed");
+            continue;
+        }
+        slots[i].used = 0;
+        count++;
+        k_msleep(5);
+    }
+
+    return count;
+}
+
+bool cover_store_has(const char* url)
+{
+    struct header h;
+
+    return area != NULL && find(url, &h) >= 0;
+}
+
 size_t cover_store_load(const char* url, uint8_t* buf, size_t cap)
 {
     struct header h;

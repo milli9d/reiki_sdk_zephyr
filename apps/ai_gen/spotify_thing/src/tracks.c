@@ -70,9 +70,14 @@ void tracks_observe(struct tracks* t, const struct track* now)
             while (found < t->ahead && strcmp(now->id, t->next[found].id) != 0) {
                 found++;
             }
-            push_current(t);
-            /* Moved along the queue, else somewhere unrelated */
-            drop_next(t, (found < t->ahead) ? found + 1 : t->ahead);
+            if (t->ahead > 0 && found == t->ahead) {
+                /* Jumped elsewhere: stepping back would not retrace what was heard */
+                t->count = 0;
+                t->ahead = 0;
+            } else {
+                push_current(t);
+                drop_next(t, (found < t->ahead) ? found + 1 : t->ahead);
+            }
         }
     }
     t->current = *now;

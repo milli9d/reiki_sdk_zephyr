@@ -9,6 +9,8 @@
 #include <lvgl.h>
 
 #include "art.h"
+#include "buttons.h"
+#include "splash.h"
 #include "spotify.h"
 #include "ui.h"
 
@@ -20,6 +22,8 @@
  *   swipe right  previous track
  *   swipe up     volume up
  *   swipe down   volume down
+ *
+ * Keys: BOOT toggles shuffle, PWR steps through the repeat modes.
  */
 
 /* ========================================================================= */
@@ -33,7 +37,8 @@
 #define TEXT_W     320
 #define ART_RADIUS 14
 
-#define TOAST_MS 900 /* how long the volume/skip pill stays up */
+#define TOAST_MS  900 /* how long the volume/skip pill stays up */
+#define BUTTON_MS 20  /* key sampling period */
 
 #define COLOR_TEXT   0xFFFFFF
 #define COLOR_SUBTLE 0xB3B3B3
@@ -53,6 +58,8 @@ static lv_obj_t*   artist_lbl;
 static lv_obj_t*   bar;
 static lv_obj_t*   elapsed_lbl;
 static lv_obj_t*   total_lbl;
+static lv_obj_t*   shuffle_lbl;
+static lv_obj_t*   repeat_lbl;
 static lv_obj_t*   toast;
 static lv_obj_t*   toast_lbl;
 static lv_timer_t* toast_timer;
@@ -258,6 +265,54 @@ static void on_gesture(lv_event_t* e)
 }
 
 /* ========================================================================= */
+/* Keys */
+/* ========================================================================= */
+
+/**
+ * @brief Sample the keys and act on new presses.
+ */
+static void on_button_timer(lv_timer_t* t)
+{
+    static const char* const repeat_text[] = {
+        [SPOTIFY_REPEAT_OFF] = LV_SYMBOL_LOOP "  Repeat off",
+        [SPOTIFY_REPEAT_ALL] = LV_SYMBOL_LOOP "  Repeat all",
+        [SPOTIFY_REPEAT_ONE] = LV_SYMBOL_LOOP "  Repeat one",
+    };
+    uint32_t pressed = buttons_poll();
+
+    ARG_UNUSED(t);
+
+    if (pressed == 0 || np.status != SPOTIFY_PLAYING) {
+        return;
+    }
+
+    if ((pressed & BUTTON_SHUFFLE) != 0) {
+        spotify_send(SPOTIFY_CMD_SHUFFLE);
+        ui_update();
+        show_toast(np.shuffle ? LV_SYMBOL_SHUFFLE "  Shuffle on"
+                              : LV_SYMBOL_SHUFFLE "  Shuffle off");
+    }
+    if ((pressed & BUTTON_REPEAT) != 0) {
+        spotify_send(SPOTIFY_CMD_REPEAT);
+        ui_update();
+        show_toast(repeat_text[np.repeat]);
+    }
+}
+
+/**
+ * @brief Colour the shuffle and repeat icons under the progress bar.
+ */
+static void show_modes(void)
+{
+    lv_obj_set_style_text_color(shuffle_lbl,
+                                lv_color_hex(np.shuffle ? COLOR_ACCENT : COLOR_TRACK), 0);
+    lv_obj_set_style_text_color(
+        repeat_lbl, lv_color_hex(np.repeat != SPOTIFY_REPEAT_OFF ? COLOR_ACCENT : COLOR_TRACK), 0);
+    lv_label_set_text(repeat_lbl,
+                      np.repeat == SPOTIFY_REPEAT_ONE ? LV_SYMBOL_LOOP " 1" : LV_SYMBOL_LOOP);
+}
+
+/* ========================================================================= */
 /* Construction */
 /* ========================================================================= */
 
@@ -372,6 +427,18 @@ void ui_init(void)
     lv_obj_set_style_text_color(total_lbl, lv_color_hex(COLOR_SUBTLE), 0);
     lv_obj_align_to(total_lbl, bar, LV_ALIGN_OUT_BOTTOM_RIGHT, 0, 6);
 
+    shuffle_lbl = lv_label_create(scr);
+    lv_label_set_text(shuffle_lbl, LV_SYMBOL_SHUFFLE);
+    lv_obj_align(shuffle_lbl, LV_ALIGN_TOP_MID, -24, BAR_Y + 10);
+    repeat_lbl = lv_label_create(scr);
+    lv_label_set_text(repeat_lbl, LV_SYMBOL_LOOP);
+    lv_obj_align(repeat_lbl, LV_ALIGN_TOP_MID, 24, BAR_Y + 10);
+    lv_obj_set_hidden(shuffle_lbl, true);
+    lv_obj_set_hidden(repeat_lbl, true);
+
+    buttons_init();
+    lv_timer_create(on_button_timer, BUTTON_MS, NULL);
+
     /* Pill for volume and skip feedback, over the bottom of the cover */
     toast = lv_obj_create(scr);
     lv_obj_set_size(toast, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
@@ -396,6 +463,7 @@ void ui_init(void)
     lv_timer_set_auto_delete(toast_timer, false);
 
     ui_update();
+    splash_show();
 }
 
 /* ========================================================================= */
@@ -421,6 +489,8 @@ static void show_status(void)
     lv_obj_set_hidden(paused_overlay, true);
     lv_label_set_text(elapsed_lbl, "");
     lv_label_set_text(total_lbl, "");
+    lv_obj_set_hidden(shuffle_lbl, true);
+    lv_obj_set_hidden(repeat_lbl, true);
 }
 
 /**
@@ -458,6 +528,9 @@ void ui_update(void)
             fmt_time(buf, sizeof(buf), np.duration_ms);
             lv_label_set_text(total_lbl, buf);
             lv_obj_set_hidden(bar, false);
+            lv_obj_set_hidden(shuffle_lbl, false);
+            lv_obj_set_hidden(repeat_lbl, false);
+            show_modes();
             lv_obj_set_hidden(paused_overlay, np.is_playing || np.art == NULL);
             shown_elapsed_s = UINT32_MAX;
 

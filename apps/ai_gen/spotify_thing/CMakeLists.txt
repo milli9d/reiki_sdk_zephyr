@@ -19,9 +19,11 @@ target_sources(app PRIVATE
     src/https.c
     src/mjson.c
     src/art.c
+    src/buttons.c
     src/cover_store.c
     src/tracks.c
     src/spotify.c
+    src/splash.c
     src/ui.c
 )
 

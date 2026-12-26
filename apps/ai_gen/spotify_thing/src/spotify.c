@@ -42,7 +42,7 @@ LOG_MODULE_REGISTER(spotify, LOG_LEVEL_INF);
 #define VOLUME_HOLD_MS  1500  /* keep a swiped volume over stale poll results */
 
 #define SKIP_HOLD_MS    2500  /* keep a skipped-to track over stale poll results */
-#define QUEUE_PERIOD_MS 30000 /* re-read the queue, it can be edited any time */
+#define QUEUE_PERIOD_MS 10000 /* re-read the queue, it can be edited any time */
 
 /* The queue response lists 20 full tracks, each naming every market */
 #define JSON_BUF_SIZE (256 * 1024)
@@ -52,6 +52,8 @@ LOG_MODULE_REGISTER(spotify, LOG_LEVEL_INF);
 #define COVER_WINDOW  4
 /* The window, the current cover and two spare to decode into */
 #define COVER_SLOTS   (2 * COVER_WINDOW + 3)
+/* Queue entries whose covers are saved to flash ahead of time */
+#define BACKLOG_LEN   20
 
 #define THREAD_STACK_SIZE 16384
 #define THREAD_PRIORITY   7
@@ -67,6 +69,8 @@ enum spotify_msg {
     MSG_PREVIOUS = SPOTIFY_CMD_PREVIOUS,
     MSG_VOL_UP   = SPOTIFY_CMD_VOL_UP,
     MSG_VOL_DOWN = SPOTIFY_CMD_VOL_DOWN,
+    MSG_SHUFFLE  = SPOTIFY_CMD_SHUFFLE,
+    MSG_REPEAT   = SPOTIFY_CMD_REPEAT,
     MSG_WAKE,
 };
 
@@ -94,6 +98,10 @@ static struct cover {
 static char   unsaved_url[sizeof(((struct track*)0)->art_url)];
 static size_t unsaved_len;
 
+/** Covers of everything in the queue, for filling the flash cache. In PSRAM. */
+static char (*backlog)[sizeof(((struct track*)0)->art_url)];
+static int backlog_len;
+
 /** Session. */
 static char    access_token[512];
 static int64_t token_expiry_ms;
@@ -109,12 +117,25 @@ static struct tracks view;
 /** Uptime until which a skipped-to track wins over polled values. */
 static int64_t skip_hold_until;
 
+/** The track last skipped away from; Spotify may still report it for a while. */
+static char    stale_id[sizeof(((struct track*)0)->id)];
+static int64_t stale_until;
+
 /** Which track the queue was last read for, and when to read it again. */
 static char    queue_for[sizeof(((struct track*)0)->id)];
 static int64_t queue_due_ms;
 
 /** Uptime until which the locally set volume wins over polled values. */
 static int64_t volume_hold_until;
+
+/** Likewise for a shuffle or repeat set with a key. */
+static int64_t mode_hold_until;
+
+/** Set from the shell, acted on by the client thread. */
+static atomic_t clear_art_requested;
+
+/** Spotify's names for enum spotify_repeat. */
+static const char* const repeat_names[] = { "off", "context", "track" };
 
 /* ========================================================================= */
 /* State Publishing */
@@ -584,6 +605,17 @@ static void show_track(struct now_playing* np, const struct track* t)
 }
 
 /**
+ * @brief Drop what is known about the tracks ahead and read the queue again,
+ *        after a change of order. Call with state_lock held.
+ */
+static void forget_ahead(void)
+{
+    confirmed.ahead = 0;
+    view.ahead      = 0;
+    queue_for[0]    = '\0';
+}
+
+/**
  * @brief Parse the response in json_buf.
  *
  * @return 0 on success, negative errno otherwise
@@ -654,10 +686,18 @@ static int poll_player(void)
     np.volume          = mjson_get_int(&doc, "device.volume_percent", &v) ? (int)v : -1;
     np.supports_volume = false;
     mjson_get_bool(&doc, "device.supports_volume", &np.supports_volume);
+    mjson_get_bool(&doc, "shuffle_state", &np.shuffle);
+    mjson_get_str(&doc, "repeat_state", type, sizeof(type));
+    for (int i = 0; i < ARRAY_SIZE(repeat_names); i++) {
+        if (strcmp(type, repeat_names[i]) == 0) {
+            np.repeat = (enum spotify_repeat)i;
+        }
+    }
     show_track(&np, &item);
 
     k_mutex_lock(&state_lock, K_FOREVER);
-    if (k_uptime_get() < skip_hold_until && strcmp(item.id, view.current.id) != 0) {
+    if ((k_uptime_get() < skip_hold_until && strcmp(item.id, view.current.id) != 0) ||
+        (k_uptime_get() < stale_until && strcmp(item.id, stale_id) == 0)) {
         /* Spotify has not caught up with the skip yet */
         k_mutex_unlock(&state_lock);
         return 200;
@@ -667,6 +707,8 @@ static int poll_player(void)
     if (strcmp(item.id, view.current.id) == 0) {
         /* Any skip shown early turned out right */
         confirmed = view;
+    } else if (strcmp(view.current.id, confirmed.current.id) != 0) {
+        LOG_WRN("Skip showed \"%s\" but Spotify plays \"%s\"", view.current.title, item.title);
     }
     if (strcmp(item.id, confirmed.current.id) != 0) {
         LOG_INF("Now playing: %s - %s", np.artist, np.title);
@@ -681,6 +723,13 @@ static int poll_player(void)
     np.stamp_ms    = k_uptime_get();
     if (np.stamp_ms < volume_hold_until) {
         np.volume = state.volume;
+    }
+    if (np.stamp_ms < mode_hold_until) {
+        np.shuffle = state.shuffle;
+        np.repeat  = state.repeat;
+    } else if (np.shuffle != state.shuffle || np.repeat != state.repeat) {
+        /* Changed on another device */
+        forget_ahead();
     }
     state = np;
     publish_cover(item.art_url);
@@ -729,6 +778,21 @@ static void fetch_queue(void)
             break;
         }
         n++;
+    }
+
+    backlog_len = 0;
+    for (int i = 0; backlog != NULL && i < BACKLOG_LEN; i++) {
+        char images[32];
+
+        snprintf(images, sizeof(images), "queue.%d.album.images", i);
+        if (mjson_find(&doc, images) < 0) {
+            /* Episodes carry their own images */
+            snprintf(images, sizeof(images), "queue.%d.images", i);
+        }
+        pick_image(&doc, images, backlog[backlog_len], sizeof(backlog[0]));
+        if (backlog[backlog_len][0] != '\0') {
+            backlog_len++;
+        }
     }
 
     k_mutex_lock(&state_lock, K_FOREVER);
@@ -795,6 +859,44 @@ static void prefetch(int64_t until_ms)
 }
 
 /**
+ * @brief Save one more queued cover to flash, without decoding it.
+ *
+ * One per poll keeps the flash stalls spread out.
+ */
+static void fill_store(void)
+{
+    static int failures;
+    int64_t    start = k_uptime_get();
+
+    if (k_msgq_num_used_get(&spotify_msgq) > 0 || jpeg_buf == NULL) {
+        return;
+    }
+    /* jpeg_buf may still hold a download waiting to be written */
+    save_cover();
+
+    for (int i = 0; i < backlog_len; i++) {
+        size_t len;
+
+        if (backlog[i][0] == '\0' || cover_store_has(backlog[i])) {
+            continue;
+        }
+        len = download_cover(backlog[i]);
+        if (len == 0) {
+            /* Give up on an image that keeps failing, so it blocks no others */
+            if (++failures >= 3) {
+                backlog[i][0] = '\0';
+                failures      = 0;
+            }
+            return;
+        }
+        failures = 0;
+        cover_store_save(backlog[i], jpeg_buf, len);
+        LOG_INF("Queued cover saved to flash in %lld ms", k_uptime_get() - start);
+        return;
+    }
+}
+
+/**
  * @brief Send a player control.
  *
  * @param[in]   cmd         control
@@ -806,14 +908,18 @@ static int send_control(enum spotify_cmd cmd)
     struct https_response rsp;
     enum http_method      method = HTTP_POST;
     const char*           path;
-    char                  vol_path[48];
+    char                  query[48];
     bool                  playing;
+    bool                  shuffle;
+    enum spotify_repeat   repeat;
     int                   volume;
     int                   ret;
 
     k_mutex_lock(&state_lock, K_FOREVER);
     playing = state.is_playing;
     volume  = state.volume;
+    shuffle = state.shuffle;
+    repeat  = state.repeat;
     k_mutex_unlock(&state_lock);
 
     switch (cmd) {
@@ -832,8 +938,20 @@ static int send_control(enum spotify_cmd cmd)
                 return 0;
             }
             method = HTTP_PUT;
-            snprintf(vol_path, sizeof(vol_path), "/v1/me/player/volume?volume_percent=%d", volume);
-            path = vol_path;
+            snprintf(query, sizeof(query), "/v1/me/player/volume?volume_percent=%d", volume);
+            path = query;
+            break;
+        case SPOTIFY_CMD_SHUFFLE:
+            /* spotify_send() already set the wanted mode, as for repeat */
+            method = HTTP_PUT;
+            snprintf(query, sizeof(query), "/v1/me/player/shuffle?state=%s",
+                     shuffle ? "true" : "false");
+            path = query;
+            break;
+        case SPOTIFY_CMD_REPEAT:
+            method = HTTP_PUT;
+            snprintf(query, sizeof(query), "/v1/me/player/repeat?state=%s", repeat_names[repeat]);
+            path = query;
             break;
         default:
             path = "/v1/me/player/previous";
@@ -851,7 +969,12 @@ static int send_control(enum spotify_cmd cmd)
         k_mutex_lock(&state_lock, K_FOREVER);
         view            = confirmed;
         skip_hold_until = 0;
+        stale_until     = 0;
         k_mutex_unlock(&state_lock);
+    }
+    if (rsp.status >= 300 && (cmd == SPOTIFY_CMD_SHUFFLE || cmd == SPOTIFY_CMD_REPEAT)) {
+        /* Let the next poll show the real mode again */
+        mode_hold_until = 0;
     }
     if (rsp.status == 403 && (cmd == SPOTIFY_CMD_VOL_UP || cmd == SPOTIFY_CMD_VOL_DOWN)) {
         LOG_WRN("This device does not allow volume control");
@@ -977,6 +1100,9 @@ static void alloc_buffers(void)
             SMH_REG_ATTR_EXTERNAL, 4, ART_SIZE * ART_SIZE * sizeof(uint16_t));
     }
 
+    backlog = shared_multi_heap_aligned_alloc(SMH_REG_ATTR_EXTERNAL, 4,
+                                              BACKLOG_LEN * sizeof(backlog[0]));
+
     if (json_buf == NULL || json_toks == NULL) {
         LOG_ERR("PSRAM allocation failed");
         k_panic();
@@ -984,6 +1110,24 @@ static void alloc_buffers(void)
     if (jpeg_buf == NULL || covers[COVER_SLOTS - 1].image.pixels == NULL) {
         LOG_WRN("No memory for album art");
     }
+}
+
+/**
+ * @brief Drop all cached covers. The one on screen stays until it is replaced.
+ */
+static void clear_art_cache(void)
+{
+    k_mutex_lock(&state_lock, K_FOREVER);
+    for (int i = 0; i < COVER_SLOTS; i++) {
+        covers[i].url[0]  = '\0';
+        covers[i].used_ms = 0;
+    }
+    k_mutex_unlock(&state_lock);
+    unsaved_len = 0;
+    /* Read the queue again before filling */
+    backlog_len = 0;
+
+    LOG_INF("Cleared %d covers from flash", cover_store_clear());
 }
 
 /**
@@ -1006,6 +1150,10 @@ static void spotify_main(void* a, void* b, void* c_)
         uint8_t msg;
         bool    have_cmd = k_msgq_get(&spotify_msgq, &msg, SYS_TIMEOUT_MS(wait_ms)) == 0;
         int     ret;
+
+        if (atomic_cas(&clear_art_requested, 1, 0)) {
+            clear_art_cache();
+        }
 
         creds_get(&c);
         if (!ensure_wifi(&c)) {
@@ -1041,6 +1189,7 @@ static void spotify_main(void* a, void* b, void* c_)
                     int64_t next_poll = k_uptime_get() + wait_ms;
 
                     prefetch(next_poll);
+                    fill_store();
                     wait_ms = (int)MAX(next_poll - k_uptime_get(), 0);
                 }
                 break;
@@ -1076,6 +1225,13 @@ void spotify_start(void)
     k_thread_name_set(&spotify_thread, "spotify");
 }
 
+void spotify_clear_art_cache(void)
+{
+    atomic_set(&clear_art_requested, 1);
+    /* Same wake-up as for changed login details */
+    on_creds_changed();
+}
+
 bool spotify_get(struct now_playing* out, uint32_t since)
 {
     bool changed;
@@ -1107,8 +1263,10 @@ void spotify_send(enum spotify_cmd cmd)
         state.version++;
     } else if ((cmd == SPOTIFY_CMD_NEXT || cmd == SPOTIFY_CMD_PREVIOUS) &&
                state.status == SPOTIFY_PLAYING) {
+        strcpy(stale_id, view.current.id);
         bool known = (cmd == SPOTIFY_CMD_NEXT) ? tracks_skip_next(&view)
                                                : tracks_skip_previous(&view);
+        stale_until = k_uptime_get() + SKIP_HOLD_MS;
 
         if (known) {
             /* Optimistic: show the neighbour now, the polls confirm */
@@ -1132,6 +1290,16 @@ void spotify_send(enum spotify_cmd cmd)
         state.volume      = CLAMP(state.volume + step, 0, 100);
         volume_hold_until = k_uptime_get() + VOLUME_HOLD_MS;
         state.version++;
+    } else if ((cmd == SPOTIFY_CMD_SHUFFLE || cmd == SPOTIFY_CMD_REPEAT) &&
+               state.status == SPOTIFY_PLAYING) {
+        if (cmd == SPOTIFY_CMD_SHUFFLE) {
+            state.shuffle = !state.shuffle;
+        } else {
+            state.repeat = (enum spotify_repeat)((state.repeat + 1) % ARRAY_SIZE(repeat_names));
+        }
+        mode_hold_until = k_uptime_get() + VOLUME_HOLD_MS;
+        state.version++;
+        forget_ahead();
     }
     k_mutex_unlock(&state_lock);
 

@@ -32,6 +32,15 @@ enum spotify_cmd {
     SPOTIFY_CMD_PREVIOUS, /**< back to the previous track */
     SPOTIFY_CMD_VOL_UP,   /**< volume up one step */
     SPOTIFY_CMD_VOL_DOWN, /**< volume down one step */
+    SPOTIFY_CMD_SHUFFLE,  /**< turn shuffle on or off */
+    SPOTIFY_CMD_REPEAT,   /**< repeat off, then all, then one */
+};
+
+/** Repeat mode, in the order the control steps through. */
+enum spotify_repeat {
+    SPOTIFY_REPEAT_OFF,
+    SPOTIFY_REPEAT_ALL, /**< the playlist or album */
+    SPOTIFY_REPEAT_ONE, /**< the current track */
 };
 
 /** Volume change per swipe, in percent. */
@@ -51,6 +60,8 @@ struct now_playing {
     int64_t                 stamp_ms;        /**< k_uptime_get() when progress was read */
     int                     volume;          /**< device volume 0-100, -1 if unknown */
     bool                    supports_volume; /**< the device accepts volume changes */
+    bool                    shuffle;         /**< shuffle is on */
+    enum spotify_repeat     repeat;          /**< repeat mode */
     uint32_t                art_version;     /**< bumps when the cover changes */
     const struct art_image* art;             /**< current cover, NULL if none */
 };
@@ -69,6 +80,13 @@ void spotify_start(void);
  * @return true if @p out was updated
  */
 bool spotify_get(struct now_playing* out, uint32_t since);
+
+/**
+ * @brief Drop all cached album art, in flash and in memory.
+ *
+ * Done by the client thread, so this returns before it happens.
+ */
+void spotify_clear_art_cache(void);
 
 /**
  * @brief Queue a player control; the UI is updated optimistically.
