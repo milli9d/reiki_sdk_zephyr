@@ -22,12 +22,16 @@ set -u
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APPS_DIR="${REPO_DIR}/apps"
 BOARDS_DIR="${REPO_DIR}/sdk/boards"
-BUILD_ROOT="${REPO_DIR}/build"
 STATE_FILE="${REPO_DIR}/.zephyr_cache"
-SETUP_SCRIPT="${REPO_DIR}/scripts/build/env/setup.sh"
+ZEPHYR_URL="https://github.com/zephyrproject-rtos/zephyr"
+DEFAULT_REF="main"
 
 # West workspace holding zephyr/ and the Python venv; override with the env var
 ZEPHYR_WORKSPACE="${ZEPHYR_WORKSPACE:-${HOME}/zephyrproject}"
+
+# Builds live in the workspace, not the repo: a repo on a slow filesystem (a
+# Windows drive under WSL) makes every object file write slow
+BUILD_ROOT="${BUILD_ROOT:-${ZEPHYR_WORKSPACE}/build/$(basename "${REPO_DIR}")}"
 
 if [[ -t 1 ]]; then
     C_DIM=$'\033[0;90m'
@@ -45,6 +49,7 @@ fi
 APP=""
 BOARD=""
 PORT=""
+REF=""
 
 # ============================================================================ #
 # Output helpers
@@ -126,7 +131,7 @@ list_ports() {
 
 app_dir() { echo "${APPS_DIR}/${APP}"; }
 
-# build/<app with / as _>/<board with / as _>
+# <build root>/<app with / as _>/<board with / as _>
 build_dir() {
     local a="${APP//\//_}" b="${BOARD//\//_}"
     echo "${BUILD_ROOT}/${a}/${b}"
@@ -276,7 +281,7 @@ cmd_purge() {
     local dir
     dir="$(build_dir)"
     [[ -d "${dir}" ]] || { ok "No build directory"; return 0; }
-    # Only ever delete our own build/<app>/<board> directories
+    # Only ever delete our own <build root>/<app>/<board> directories
     case "${dir}" in
         "${BUILD_ROOT}"/*/*) rm -rf "${dir}" && ok "Deleted ${dir}" ;;
         *) err "Refusing to delete ${dir}" ;;
@@ -295,12 +300,104 @@ cmd_report() {
 
 cmd_update() { west_run update; }
 
-cmd_setup() {
-    if [[ ! -x "${SETUP_SCRIPT}" && ! -f "${SETUP_SCRIPT}" ]]; then
-        err "Setup script not found: ${SETUP_SCRIPT}"
+# cmd_upgrade [ref] : move zephyr/ itself to a new revision, then bring the
+# modules, Python packages and blobs in line with it. Without a ref, the
+# checked out branch is fast-forwarded. 'west update' alone never moves zephyr/.
+cmd_upgrade() {
+    local ref="${1:-}" zephyr="${ZEPHYR_WORKSPACE}/zephyr"
+    local branch before
+    check_env || return 1
+
+    if [[ -n "$(git -C "${zephyr}" status --porcelain --untracked-files=no)" ]]; then
+        err "${zephyr} has uncommitted changes; commit or stash them first"
         return 1
     fi
-    bash "${SETUP_SCRIPT}" "${ZEPHYR_WORKSPACE}"
+    branch="$(git -C "${zephyr}" symbolic-ref -q --short HEAD)"
+    # On a tag or commit there is no branch to follow
+    if [[ -z "${ref}" && -z "${branch}" ]]; then
+        ref="${DEFAULT_REF}"
+    fi
+    before="$(git -C "${zephyr}" rev-parse --short HEAD)"
+
+    info "Fetching Zephyr"
+    git -C "${zephyr}" fetch --tags origin || { err "Fetch failed"; return 1; }
+
+    if [[ -n "${ref}" ]]; then
+        git -C "${zephyr}" checkout "${ref}" || { err "Cannot check out ${ref}"; return 1; }
+        branch="$(git -C "${zephyr}" symbolic-ref -q --short HEAD)"
+    fi
+    # A tag or commit is already final; a branch still needs its new commits
+    if [[ -n "${branch}" ]]; then
+        git -C "${zephyr}" merge --ff-only "origin/${branch}" ||
+            { err "Cannot fast-forward ${branch} to origin/${branch}"; return 1; }
+    fi
+    ok "zephyr/ ${before} -> $(git -C "${zephyr}" rev-parse --short HEAD)"
+
+    info "Updating modules"
+    west_run update && west_run zephyr-export || { err "Module update failed"; return 1; }
+
+    info "Updating Python packages"
+    west_run packages pip --install || { err "Python package install failed"; return 1; }
+
+    # Wi-Fi on Espressif boards needs binary blobs matching the new modules
+    if [[ -d "${ZEPHYR_WORKSPACE}/modules/hal/espressif" ]]; then
+        info "Fetching Espressif blobs"
+        west_run blobs fetch hal_espressif || { err "Blob fetch failed"; return 1; }
+    fi
+
+    # Installs the SDK version this Zephyr asks for; skips it if present
+    if [[ -f "${zephyr}/SDK_VERSION" ]]; then
+        info "Checking Zephyr SDK $(cat "${zephyr}/SDK_VERSION")"
+        west_run sdk install || { err "SDK install failed"; return 1; }
+    fi
+
+    ok "Zephyr updated. Pristine-build your apps; to go back: --ref ${before}"
+}
+
+# Install the system packages a Zephyr build needs, if any are missing
+install_host_deps() {
+    local tool missing=()
+    for tool in git cmake ninja gperf dtc wget python3; do
+        command -v "${tool}" >/dev/null 2>&1 || missing+=("${tool}")
+    done
+    python3 -c 'import ensurepip' >/dev/null 2>&1 || missing+=("python3-venv")
+    [[ ${#missing[@]} -gt 0 ]] || return 0
+
+    info "Installing host dependencies (missing: ${missing[*]})"
+    if command -v apt-get >/dev/null 2>&1; then
+        sudo apt-get update && sudo apt-get install -y git build-essential cmake ninja-build \
+            gperf ccache device-tree-compiler wget python3 python3-pip python3-venv \
+            python3-setuptools libmagic-dev openocd
+    elif command -v brew >/dev/null 2>&1; then
+        brew install git cmake ninja gperf python3 ccache dtc libmagic wget openocd
+    else
+        err "Install these first (on macOS, get Homebrew from https://brew.sh): ${missing[*]}"
+        return 1
+    fi
+}
+
+# cmd_setup [ref] : create the workspace if needed, then put it on <ref>
+# (a tag or branch, default main) with everything that goes with it
+cmd_setup() {
+    local ref="${1:-${DEFAULT_REF}}" venv="${ZEPHYR_WORKSPACE}/.venv"
+
+    install_host_deps || { err "Host dependencies not installed"; return 1; }
+
+    if [[ ! -f "${venv}/bin/activate" ]]; then
+        info "Creating Python venv ${venv}"
+        python3 -m venv "${venv}" || { err "Cannot create the venv"; return 1; }
+    fi
+    (
+        # shellcheck disable=SC1091
+        source "${venv}/bin/activate"
+        command -v west >/dev/null 2>&1 || pip install west || exit 1
+        if [[ ! -d "${ZEPHYR_WORKSPACE}/.west" ]]; then
+            info "Creating west workspace at ${ZEPHYR_WORKSPACE}"
+            west init -m "${ZEPHYR_URL}" --mr "${ref}" "${ZEPHYR_WORKSPACE}" || exit 1
+        fi
+    ) || { err "Workspace setup failed"; return 1; }
+
+    cmd_upgrade "${ref}"
 }
 
 cmd_status() {
@@ -396,7 +493,8 @@ show_menu() {
     echo
     menu_item a "Change app" && menu_item b "Change board" && echo
     menu_item p "Serial port" && menu_item u "West update" && echo
-    menu_item s "Setup Zephyr" && menu_item q "Quit" && echo
+    menu_item z "Update Zephyr base" && menu_item s "Setup Zephyr" && echo
+    menu_item q "Quit" && echo
     echo
     printf "> "
 }
@@ -407,6 +505,17 @@ confirm() {
     printf "%s [y/N] " "$1"
     read -r answer
     [[ "${answer}" == y || "${answer}" == Y ]]
+}
+
+# ask_ref <what Enter means> : prompt for a Zephyr version, listing recent tags
+ask_ref() {
+    local ref tags
+    tags="$(git -C "${ZEPHYR_WORKSPACE}/zephyr" tag -l 'v*' --sort=-v:refname 2>/dev/null |
+        grep -v -- -rc | head -5 | tr '\n' ' ')"
+    [[ -z "${tags}" ]] || echo "Recent releases: ${tags}" >&2
+    printf "Tag or branch (Enter for %s): " "$1" >&2
+    read -r ref
+    echo "${ref}"
 }
 
 interactive() {
@@ -433,7 +542,16 @@ interactive() {
             b) select_board ;;
             p) select_port ;;
             u) confirm "Run west update in ${ZEPHYR_WORKSPACE}?" && cmd_update ;;
-            s) confirm "Install or update Zephyr in ${ZEPHYR_WORKSPACE}?" && cmd_setup ;;
+            z)
+                local ref
+                ref="$(ask_ref "the current branch, else ${DEFAULT_REF}")"
+                confirm "Update Zephyr in ${ZEPHYR_WORKSPACE} to ${ref:-its latest}?" && cmd_upgrade "${ref}"
+                ;;
+            s)
+                local ref
+                ref="$(ask_ref "${DEFAULT_REF}")"
+                confirm "Set up Zephyr ${ref:-${DEFAULT_REF}} in ${ZEPHYR_WORKSPACE}?" && cmd_setup "${ref}"
+                ;;
             q | $'\e') exit 0 ;;
             "") ;;
             *) warn "Unknown option '${key}'" ;;
@@ -465,19 +583,24 @@ ${C_BOLD}Commands${C_RESET}
   boards       list board targets from sdk/boards
   ports        list serial ports
   status       show the current selection
-  update       west update
-  setup        install Zephyr into the workspace
+  update       west update (modules only)
+  upgrade      update zephyr/ itself, then modules, packages, blobs and SDK
+  setup        install host tools and Zephyr into the workspace
 
 ${C_BOLD}Options${C_RESET}
   -a, --app <app>       app under apps/ (e.g. ai_gen/juul); default: the app
                         you are in, else the last one used
   -b, --board <target>  board target (e.g. esp32s3_1_8_amoled_touch/esp32s3/procpu)
   -p, --port <device>   serial port; default: the only connected one
+  -r, --ref <ref>       tag or branch for setup (default main) and upgrade
+                        (default: the checked out branch, else main)
 
 ${C_BOLD}Environment${C_RESET}
   ZEPHYR_WORKSPACE      west workspace (default ~/zephyrproject)
+  BUILD_ROOT            where builds go (default <workspace>/build/<repo name>)
 
-Builds go to build/<app>/<board>/. Selections are remembered in .zephyr_cache.
+Builds go to <BUILD_ROOT>/<app>/<board>/. Selections are remembered in
+.zephyr_cache.
 EOF
 }
 
@@ -501,6 +624,14 @@ main() {
                 ;;
             -p | --port)
                 PORT="$2"
+                shift 2
+                ;;
+            -r | --ref)
+                REF="${2:-}"
+                if [[ -z "${REF}" ]]; then
+                    err "$1 needs a tag, branch or commit"
+                    exit 2
+                fi
                 shift 2
                 ;;
             -h | --help | help)
@@ -541,7 +672,8 @@ main() {
         ports) list_ports ;;
         status) cmd_status ;;
         update) cmd_update ;;
-        setup) cmd_setup ;;
+        upgrade) cmd_upgrade "${REF}" ;;
+        setup) cmd_setup "${REF}" ;;
         *)
             err "Unknown command '${command}'"
             usage
